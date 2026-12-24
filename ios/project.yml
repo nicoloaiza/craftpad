@@ -1,0 +1,87 @@
+# XcodeGen project: `cd ios && xcodegen` makes CraftPad.xcodeproj.
+# Build ../build/CraftPadCore.xcframework and Generated/ first: ../scripts/build-ios.sh
+name: CraftPad
+options:
+  bundleIdPrefix: dev.nicoloaiza
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.10"
+    TARGETED_DEVICE_FAMILY: "2"          # iPad only
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+targets:
+  CraftPad:
+    type: application
+    platform: iOS
+    sources:
+      - path: CraftPad
+      - path: Generated
+        optional: true
+      # Shown in Acerca de > Licencias.
+      - path: ../LICENSE-MIT
+        buildPhase: resources
+    dependencies:
+      - framework: ../build/CraftPadCore.xcframework
+        embed: false
+    info:
+      path: CraftPad/Info.plist
+      properties:
+        CFBundleDisplayName: CraftPad
+        LSSupportsOpeningDocumentsInPlace: true
+        # The project library lives in the app's Documents folder; expose it in Files.
+        UIFileSharingEnabled: true
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: true
+        UIRequiresFullScreen: false
+        # Without a launch screen iOS runs the app letterboxed in a compatibility size.
+        UILaunchScreen: {}
+        # Trackpad and mouse clicks arrive as .indirectPointer touches (CADCanvasView handles them).
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        # SolidCraft designs (.sc). Exported, not imported: DocumentGroup only creates new
+        # documents of a type the app exports; with an imported type "Create Document" spins and
+        # never opens. The identifier is SolidCraft's own, so files stay compatible; if SolidCraft
+        # ever ships an iOS app that exports it, switch this back to UTImportedTypeDeclarations.
+        UTExportedTypeDeclarations:
+          - UTTypeIdentifier: io.solidcraft.design
+            UTTypeDescription: SolidCraft Design
+            UTTypeConformsTo: [public.data, public.content]
+            UTTypeTagSpecification:
+              public.filename-extension: [sc, solidcraft]
+        CFBundleDocumentTypes:
+          - CFBundleTypeName: SolidCraft Design
+            CFBundleTypeRole: Editor
+            LSHandlerRank: Owner
+            LSItemContentTypes: [io.solidcraft.design]
+    # DEVELOPMENT_TEAM comes from ios/Local.xcconfig (not in git), included by Signing.xcconfig.
+    configFiles:
+      Debug: Signing.xcconfig
+      Release: Signing.xcconfig
+    settings:
+      base:
+        # Still the first identifier: iPadOS ties the app's Documents (the projects) to it, so a new
+        # one would install as another app, without them.
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nicoloaiza.SolidCraftPad
+        # rustls-platform-verifier (the engine's HTTPS for updates and libraries) uses Security;
+        # CoreFoundation and SystemConfiguration are for sysinfo and the network crates; drop any
+        # the linker turns out not to need.
+        OTHER_LDFLAGS: ["-framework", "Security", "-framework", "SystemConfiguration", "-framework", "CoreFoundation"]
+
+  CraftPadTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: CraftPadTests
+    dependencies:
+      - target: CraftPad
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.nicoloaiza.CraftPadTests
+        GENERATE_INFOPLIST_FILE: YES

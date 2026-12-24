@@ -1,0 +1,63 @@
+[workspace]
+resolver = "3"
+members = ["crates/solidcraft-ffi", "crates/uniffi-bindgen"]
+# Upstream SolidCraft is its own workspace; its crates are path dependencies, not members.
+exclude = ["solidcraft"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.95"
+
+# Same optimisation as upstream's dev profile: the kernel is far too slow at opt-level 0.
+[profile.dev]
+opt-level = 1
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.dev.package.cavalier_contours]
+debug-assertions = false
+
+# As upstream: cadmpeg (FreeCAD/Rhino/USD/IGES/STEP codecs) builds much faster at opt-level 1.
+[profile.dev.package.cadmpeg-ir]
+opt-level = 1
+[profile.dev.package.cadmpeg-registry]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-freecad]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-iges]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-rhino]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-step]
+opt-level = 1
+[profile.dev.package.cadmpeg-codec-usd]
+opt-level = 1
+[profile.dev.package.cadmpeg-measure]
+opt-level = 1
+
+# backtrace 0.3.77 calls libc's dyld functions, which libc 0.2.190 declares for macOS only, so
+# it fails to build for iOS. vendor/backtrace is 0.3.77 declaring them itself (one file changed:
+# src/symbolize/gimli/libs_macos.rs). Drop this once a backtrace release fixes it.
+[patch.crates-io]
+backtrace = { path = "vendor/backtrace" }
+
+# The library that ships inside the iPad app.
+[profile.release]
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"
+
+# Day-to-day iPad builds (scripts/build-ios.sh's default). Optimised like release, so the kernel
+# runs at a usable speed, but without LTO: with LTO every change to the bridge re-optimises the
+# whole engine, which is most of a rebuild's time. Incremental and many codegen units, so a
+# change to crates/solidcraft-ffi recompiles in seconds and the rest is linking.
+[profile.ipad-dev]
+inherits = "release"
+lto = false
+codegen-units = 256
+incremental = true

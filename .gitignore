@@ -1,0 +1,22 @@
+# Upstream SolidCraft (scripts/fetch-solidcraft.sh) and everything built
+solidcraft/
+target/
+build/
+*.xcframework
+ios/Generated/
+DerivedData/
+
+# Xcode project: generated from ios/project.yml with XcodeGen, and carries the signing team
+ios/*.xcodeproj
+xcuserdata/
+
+# Local signing (DEVELOPMENT_TEAM) and anything secret
+ios/Local.xcconfig
+*.p12
+*.mobileprovision
+*.cer
+*.pem
+.env*
+
+.DS_Store
+.claude-backup/
