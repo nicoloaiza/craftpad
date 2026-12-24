@@ -2,18 +2,18 @@
 
 Comparación de lo que ofrece Shapr3D (según su documentación pública y sus notas de versión;
 no se probó Shapr3D para esto) con lo que hace CraftPad hoy, verificado contra el código de la
-app (`ios/CraftPad`), el historial de git y el catálogo de comandos del motor SolidCraft
+app (`ios/CraftPad`) y el catálogo de comandos del motor SolidCraft
 (`solidcraft/docs/features.md`, generado desde el registro de comandos).
 
-Leyenda: `[x]` hecho (con el commit donde llegó, si es útil) · `[~]` parcial (con la razón) ·
-`[ ]` pendiente. Entre comillas invertidas, el comando del motor que lo hace (si dice
-«falta en el motor», no hay comando todavía).
+Leyenda: `[x]` hecho · `[~]` parcial (con la razón) · `[ ]` no está, y no se planea: el proyecto
+solo recibe correcciones y mejoras. Entre comillas invertidas, el comando del motor que lo hace (si
+dice «falta en el motor», no hay comando todavía).
 
-Última revisión: 23 de diciembre de 2026.
+Última revisión: 24 de diciembre de 2026.
 
 ## Resumen
 
-| Sección | Hecho | Parcial | Pendiente |
+| Sección | Hecho | Parcial | No está |
 |---|---|---|---|
 | Boceto | 20 | 0 | 0 |
 | Modelado | 18 | 0 | 0 |
@@ -25,20 +25,20 @@ Leyenda: `[x]` hecho (con el commit donde llegó, si es útil) · `[~]` parcial 
 
 ## Boceto
 
-- [x] Arco (3 puntos, tangente, centro): `sketch.arc.three_point`, `sketch.arc.tangent`, `sketch.arc.center_point` (07569bf)
-- [x] Spline (interpolada y por puntos de control): `sketch.spline.fit_point`, `sketch.spline.control_point` (07569bf)
-- [x] Elipse: `sketch.ellipse` (07569bf)
-- [x] Polígono: `sketch.polygon.inscribed`, `.circumscribed`, `.edge` (07569bf)
-- [x] Ranura: `sketch.slot.*` (07569bf)
-- [x] Texto: `sketch.text`, con fuente, altura, negrita y cursiva (07569bf). Las fuentes del sistema del iPad, Georgia incluida, funcionan desde 795b514.
-- [x] Punto: `sketch.point` (07569bf)
-- [x] Redondeo de boceto: `sketch.fillet`; se tocan esquinas y se arrastra la flecha o se escribe el radio (031b9ce)
-- [x] Chaflán de boceto: `sketch.chamfer.*`; igual, dos distancias, distancia y ángulo (031b9ce)
-- [x] Proyectar aristas o caras a un boceto: `sketch.project`; lo proyectado queda enlazado al modelo (031b9ce)
-- [x] Curva puente: `sketch.blend_curve`, continuidad G1 a G4 (8fa373f)
-- [x] Curva de intersección: `sketch.intersect`, la sección que el plano del boceto hace en un cuerpo (8fa373f). No usa `sketch.intersection_curve` (curvas 3D entre caras).
-- [x] Peines de curvatura: `inspect.curvature_comb`, en «Análisis del boceto» (8fa373f)
-- [x] Detectar extremos abiertos: `sketch.loose_ends` y `sketch.loose_ends.tie` (8fa373f)
+- [x] Arco (3 puntos, tangente, centro): `sketch.arc.three_point`, `sketch.arc.tangent`, `sketch.arc.center_point`
+- [x] Spline (interpolada y por puntos de control): `sketch.spline.fit_point`, `sketch.spline.control_point`
+- [x] Elipse: `sketch.ellipse`
+- [x] Polígono: `sketch.polygon.inscribed`, `.circumscribed`, `.edge`
+- [x] Ranura: `sketch.slot.*`
+- [x] Texto: `sketch.text`, con fuente, altura, negrita y cursiva. Las fuentes del sistema del iPad, Georgia incluida, funcionan.
+- [x] Punto: `sketch.point`
+- [x] Redondeo de boceto: `sketch.fillet`; se tocan esquinas y se arrastra la flecha o se escribe el radio
+- [x] Chaflán de boceto: `sketch.chamfer.*`; igual, dos distancias, distancia y ángulo
+- [x] Proyectar aristas o caras a un boceto: `sketch.project`; lo proyectado queda enlazado al modelo
+- [x] Curva puente: `sketch.blend_curve`, continuidad G1 a G4
+- [x] Curva de intersección: `sketch.intersect`, la sección que el plano del boceto hace en un cuerpo. No usa `sketch.intersection_curve` (curvas 3D entre caras).
+- [x] Peines de curvatura: `inspect.curvature_comb`, en «Análisis del boceto»
+- [x] Detectar extremos abiertos: `sketch.loose_ends` y `sketch.loose_ends.tie`
 - [x] Línea, rectángulo, círculo: `sketch.line`, `sketch.circle.center`
 - [x] Recortar, extender, dividir: `sketch.trim`, `sketch.extend`, `sketch.break`
 - [x] Desfase, simetría, mover, copiar, girar, escalar curvas: `sketch.offset`, `sketch.mirror`, `sketch.move`, `sketch.scale`. Se hace desde la barra de la selección de curvas, y también desde «Más de boceto» → «Desfase» / «Simetría de boceto» y desde el menú de un boceto o una figura (abren el boceto con sus curvas elegidas).
@@ -48,23 +48,23 @@ Leyenda: `[x]` hecho (con el commit donde llegó, si es útil) · `[~]` parcial 
 
 ## Modelado
 
-- [x] Barrido: `solid.sweep`; giro, escala final, orientación, nuevo/unir/restar (6badde3)
-- [x] Recubrir (loft): `solid.loft`; figuras o caras numeradas, nuevo/unir/restar (6badde3)
-- [x] Dividir cuerpo: `solid.split_body`; por plano, cara o líneas de boceto (fe13bd0)
-- [x] Dividir cara: `solid.split_face` (fe13bd0)
-- [x] Reemplazar cara: `solid.replace_face` (fe13bd0)
-- [x] Desfase de arista (curva sobre la cara): `surface.offset_curve` (fe13bd0)
-- [x] Alinear: `solid.align` (0e04b09). Desde 1bdb21b deja el cuerpo apoyado y centrado sobre la cara destino, con una cara elegida por defecto que se puede cambiar.
-- [x] Desmoldeo: `solid.draft` (0e04b09)
-- [x] Agujero: `solid.hole`, diámetro o rosca M2–M12 (0e04b09)
-- [x] Rosca: `solid.thread`, modelada o solo anotada (0e04b09)
-- [x] Planos de construcción: `construct.plane` (5bfa9be, 80ee2fb)
-- [x] Ejes de construcción: `construct.axis` (5bfa9be)
-- [x] Puntos de construcción: `construct.point` (5bfa9be)
-- [x] Primitivas: caja, esfera, cilindro, cono y toroide: `solid.box`, `.sphere`, `.cylinder`, `.cone`, `.torus`; en Insertar (5bfa9be)
+- [x] Barrido: `solid.sweep`; giro, escala final, orientación, nuevo/unir/restar
+- [x] Recubrir (loft): `solid.loft`; figuras o caras numeradas, nuevo/unir/restar
+- [x] Dividir cuerpo: `solid.split_body`; por plano, cara o líneas de boceto
+- [x] Dividir cara: `solid.split_face`
+- [x] Reemplazar cara: `solid.replace_face`
+- [x] Desfase de arista (curva sobre la cara): `surface.offset_curve`
+- [x] Alinear: `solid.align`. Deja el cuerpo apoyado y centrado sobre la cara destino, con una cara elegida por defecto que se puede cambiar.
+- [x] Desmoldeo: `solid.draft`
+- [x] Agujero: `solid.hole`, diámetro o rosca M2–M12
+- [x] Rosca: `solid.thread`, modelada o solo anotada
+- [x] Planos de construcción: `construct.plane`
+- [x] Ejes de construcción: `construct.axis`
+- [x] Puntos de construcción: `construct.point`
+- [x] Primitivas: caja, esfera, cilindro, cono y toroide: `solid.box`, `.sphere`, `.cylinder`, `.cone`, `.torus`; en Insertar
 - [x] Extruir, revolución, redondeo, chaflán, vaciar: `solid.extrude`, `solid.revolve`, `solid.fillet`, `solid.chamfer`, `solid.shell`
 - [x] Desfasar cara, unión, resta, intersección: `solid.offset_face`, `solid.combine`
-- [x] Mover, girar, escalar, simetría, patrones: `solid.move`, `solid.scale`, `solid.mirror`, `solid.pattern.*`. El manipulador en el visor llegó en a7ac4cb, 90ade13 y 31b4f8b: flechas por eje, flechas curvas de giro, valor con calculadora, «Copia» y pivote. En el menú de un boceto, «Mover boceto» y «Copiar boceto» usan ese manipulador (Copiar con «Copia» activada).
+- [x] Mover, girar, escalar, simetría, patrones: `solid.move`, `solid.scale`, `solid.mirror`, `solid.pattern.*`. Manipulador en el visor: flechas por eje, flechas curvas de giro, valor con calculadora, «Copia» y pivote. En el menú de un boceto, «Mover boceto» y «Copiar boceto» usan ese manipulador (Copiar con «Copia» activada).
 - [x] Relieve de boceto sobre cara: `solid.emboss`
 
 ## Historial y organización
@@ -72,10 +72,10 @@ Leyenda: `[x]` hecho (con el commit donde llegó, si es útil) · `[~]` parcial 
 - [x] Editar una operación ya hecha del historial: `timeline.inspect`, `parameters.change`, `timeline.edit`. Al tocar una operación en el historial (o «Editar» en su menú) se abre un panel con sus valores; cada uno abre la calculadora, y el resultado (nuevo/unir/restar/intersecar) se puede cambiar donde la operación lo tiene. Recalcula todo lo que viene después en un solo paso de deshacer y avisa si algo deja de calcularse. Sin manipulador en el visor para esto: los valores van por campo y calculadora.
 - [x] Variables y expresiones: panel «Variables» (Insertar → Variables y expresiones) para crear, cambiar, renombrar y borrar variables con unidad (longitud, ángulo o sin unidad); el botón ƒ de «Editar» acepta nombres y fórmulas («ancho / 2»), y cambiar una variable recalcula todo lo que la usa.
 - [x] Grupos en el historial: botón de carpeta en el Historial para elegir operaciones seguidas y agruparlas; tocar el grupo lo pliega o despliega, y su menú permite renombrarlo, suprimirlo o desagruparlo.
-- [x] Renombrar cuerpos: `body.rename` y `timeline.rename`, deslizando la fila en la lista de elementos (a219f55). También desde «Renombrar» en el menú de un cuerpo seleccionado.
+- [x] Renombrar cuerpos: `body.rename` y `timeline.rename`, deslizando la fila en la lista de elementos. También desde «Renombrar» en el menú de un cuerpo seleccionado.
 - [x] Aislar cuerpos: `browser.visibility` con `isolate`, `browser.unisolate`. «Aislar» en el menú de un cuerpo, en Modos, en las acciones de la selección y en un grupo de Elementos; arriba aparece «Salir del aislamiento» mientras dura.
-- [x] Ocultar y mostrar: `browser.visibility`. Cada cuerpo conserva su fila desde 1954d87.
-- [x] Panel de elementos con búsqueda: buscador y selección múltiple (a219f55); grupos de cuerpos (`browser.group`, `browser.rename_group`, `browser.ungroup`) que se pliegan, se ocultan o se aíslan juntos; «Subir» / «Bajar», «Mover a un grupo» y «Sacar del grupo» (`browser.order`, `browser.move`). El orden y los grupos se guardan con el diseño.
+- [x] Ocultar y mostrar: `browser.visibility`. Cada cuerpo conserva su fila.
+- [x] Panel de elementos con búsqueda: buscador y selección múltiple; grupos de cuerpos (`browser.group`, `browser.rename_group`, `browser.ungroup`) que se pliegan, se ocultan o se aíslan juntos; «Subir» / «Bajar», «Mover a un grupo» y «Sacar del grupo» (`browser.order`, `browser.move`). El orden y los grupos se guardan con el diseño.
 - [x] Papelera de proyectos recientes (de la app): «Eliminar» mueve proyectos y carpetas a la papelera (Más opciones → Papelera), donde se restauran a su carpeta o se borran para siempre; lo que lleva más de 30 días se vacía solo.
 
 ## Inspección y visualización
@@ -107,17 +107,11 @@ Leyenda: `[x]` hecho (con el commit donde llegó, si es útil) · `[~]` parcial 
 
 ## Mejoras de uso pedidas (fuera de la lista de Shapr3D)
 
-- [x] Barra izquierda solo con iconos y submenús a la derecha (145e143); cada icono responde en todo su cuadro y no hay repetidos (5bfa9be)
-- [x] Tooltips al pasar el Pencil y nombres a la derecha que se muestran u ocultan (b276d95). Sin desbordes ni parpadeo en los submenús desde 31b4f8b.
-- [x] Lista de elementos: selección múltiple de cuerpos y operación sobre todos (a219f55)
-- [x] Visibilidad independiente por cuerpo (1954d87)
-- [x] Patrones: «Espaciado» y «Total» bien definidos (676c265); el patrón lineal sin flechas (277e243)
-- [x] Manipulador de mover y girar para cuerpos, bocetos y curvas, con pivote, «Copia» y calculadora (a7ac4cb, 90ade13, 31b4f8b)
-- [x] Texto con las fuentes del sistema del iPad (795b514)
+- [x] Barra izquierda solo con iconos y submenús a la derecha; cada icono responde en todo su cuadro y no hay repetidos
+- [x] Tooltips al pasar el Pencil y nombres a la derecha que se muestran u ocultan. Sin desbordes ni parpadeo en los submenús.
+- [x] Lista de elementos: selección múltiple de cuerpos y operación sobre todos
+- [x] Visibilidad independiente por cuerpo
+- [x] Patrones: «Espaciado» y «Total» bien definidos; el patrón lineal sin flechas
+- [x] Manipulador de mover y girar para cuerpos, bocetos y curvas, con pivote, «Copia» y calculadora
+- [x] Texto con las fuentes del sistema del iPad
 - [x] Menús sin «próximamente» en lo que ya funciona: Renombrar, Mover boceto, Copiar boceto, Desfase, Simetría de boceto, Aislar
-
-## Orden de trabajo
-
-1. **Boceto** (hecho) y **Modelado** (hecho).
-2. **Historial y organización** (hecho).
-3. **Medir** y **vista de sección** (hechos).

@@ -9,7 +9,7 @@
 CraftPad es una app nativa de iPad (SwiftUI + Metal) que funciona sobre el **núcleo de SolidCraft
 en Rust**, sin reescribirlo. El kernel B-rep, el solver de restricciones, el historial
 paramétrico, los archivos `.sc` y la exportación son los mismos que usa la app de escritorio de
-SolidCraft. CraftPad solo añade una interfaz pensada para el tacto y el Apple Pencil.
+SolidCraft. CraftPad añade una interfaz pensada para el tacto y el Apple Pencil.
 
 ```
 ┌────────────── SwiftUI (iPad) ───────────────┐
@@ -76,8 +76,8 @@ cargo test -p solidcraft-ffi    # soporte de ejemplo + contrato con el motor (SV
 Los tests de `crates/solidcraft-ffi/tests/contract.rs` congelan lo que la app espera del motor
 (ids de curvas SVG, profundidad de undo real, patrones con el original incluido, `body` en
 redondeo/chaflán/vaciado, Coincidente entre líneas/círculos, versión del núcleo, huella de
-mallas). Los tests Swift (`ios/CraftPadTests`) cubren la calculadora, el editor de
-restricciones, Coincidente, patrones, el objetivo de Extruir/Girar y que el visor Metal cree sus
+mallas), y los de `bracket.rs`, un soporte completo y que el motor traiga sus licencias. Los tests Swift (`ios/CraftPadTests`) cubren la calculadora, el editor de
+restricciones, Coincidente, patrones, los avisos de licencia, el objetivo de Extruir/Girar y que el visor Metal cree sus
 pipelines y suba mallas fuera del hilo principal:
 
 ```sh
@@ -95,68 +95,48 @@ xcodebuild -project ios/CraftPad.xcodeproj -scheme CraftPad \
 | Squeeze (Pencil Pro) | abre la paleta de herramientas |
 | 1 dedo | orbitar |
 | 2 dedos | desplazar y pellizcar para zoom |
-| Doble toque con 1 dedo | encuadrar la pieza |
+| Botón junto al cubo de vistas | vista isométrica y encuadrar la pieza |
 | Toque con 2 / 3 dedos | deshacer / rehacer |
 | Toque con 1 dedo | seleccionar (funciona sin Pencil) |
 | Botón "Dibujar con el dedo" | sin Pencil: 1 dedo dibuja, 2 orbitan, 3 desplazan |
 | Trackpad / ratón | clic selecciona, arrastrar orbita, scroll orbita, pellizco hace zoom |
-| Teclado | V L R C (herramientas), S boceto, E extruir, F redondear, ⌘Z / ⇧⌘Z, ↩ terminar boceto |
+| Teclado (modelo) | S boceto, L R C (línea, rectángulo, círculo), E extruir, O revolución, F redondear, H chaflán, K vaciar |
+| Teclado (boceto) | V L A S R C E G O W P (seleccionar y dibujar), F H (redondeo, chaflán), T X D (recortar, extender, dividir), J B I (proyectar, puente, intersección) |
+| Teclado (siempre) | ⌘Z / ⇧⌘Z, ↩ aceptar, Esc cancelar o salir del boceto |
 
 Cuando el Pencil está dibujando, la palma y los dedos apoyados no mueven la vista.
 
-**Modelado (estilo Shapr3D):** tocas algo y abajo aparecen las herramientas que aplican.
-Un boceto ofrece Extruir y Revolución; una cara, Empujar/tirar, Boceto aquí y Vaciar; las
-aristas, Redondear y Chaflán. Al abrir una herramienta, el resultado se ve en naranja en vivo
-(`Session::preview_visible_world`: no toca el documento hasta «Aceptar»). La distancia de
-Extruir también se ajusta arrastrando la flecha naranja, con el Pencil o el dedo. Tocar suma o
-quita caras o aristas del mismo tipo, y arrastrar el Pencil sobre el modelo selecciona por área
-las aristas que quedan dentro.
+**Modelado:** la barra de iconos de la izquierda cambia según lo que tengas seleccionado: una cara
+ofrece Boceto aquí, Desfasar cara o Vaciar; una arista, Redondear y Chaflán; un cuerpo, Mover/Rotar,
+Escalar o Simetría. Los submenús se abren a la derecha, y los nombres de los iconos se pueden
+mostrar u ocultar. El resultado se ve en vivo antes de aceptar (`Session::preview_visible_world`: no
+toca el documento). Los valores se ajustan arrastrando las flechas naranjas o tocando la cifra, que
+abre la calculadora (admite sumas como «10+5»). Tocar suma o quita elementos de la selección, y
+arrastrar el Pencil sobre el modelo elige las aristas que quedan dentro del recuadro.
 
-## Qué hay (fase 1) y qué falta
+## Qué hace
 
-**Hecho**
-- Puente Rust↔Swift: comandos JSON genéricos, así que cualquier comando nuevo de SolidCraft
-  está disponible sin tocar el puente.
-- Biblioteca de proyectos en la pantalla inicial: tarjetas con vista previa y nombre, renombrar,
-  seleccionar (y seleccionar todo) para eliminar con confirmación, crear documento con **+**,
-  importar proyectos y crear carpetas. Los archivos viven en Documentos de la app (visibles en
-  Archivos) y se guardan solos mientras se edita.
-- Visor Metal (MSAA 4×, transparencias, aristas, resaltado de cara) que redibuja solo cuando hay
-  cambios, para cuidar la batería.
-- Bocetos en XY/XZ/YZ o sobre una cara tocada (el boceto queda anclado a la cara): líneas
-  encadenadas, rectángulos y círculos, con rejilla adaptativa y cierre automático del contorno.
-- Extruir (unir/cortar, invertir), redondear aristas elegidas con el Pencil, historial con
-  suprimir/eliminar, deshacer/rehacer del sistema.
+- **Proyectos:** biblioteca con carpetas, vistas previas, importación y papelera de 30 días. Los
+  diseños se guardan solos y están visibles en la app Archivos.
+- **Boceto:** línea, arco, spline, rectángulo, círculo, elipse, polígono, ranura, texto y punto;
+  redondeo, chaflán, recortar, extender, dividir, desfase, simetría y patrones; proyectar, curva
+  puente e intersección; restricciones y cotas; imán a puntos; peines de curvatura y extremos abiertos.
+- **Sólidos:** extruir, revolución, barrido, recubrir, redondear, chaflán, vaciar, desmoldeo, agujero,
+  rosca, relieve, primitivas, operaciones booleanas, dividir y reemplazar caras, alinear, patrones y
+  planos, ejes y puntos de construcción. Mover y girar usan un manipulador en el visor, con pivote y copia.
+- **Historial:** editar, suprimir, renombrar y agrupar operaciones; variables y expresiones; lista de
+  elementos con búsqueda, grupos y aislamiento de cuerpos.
+- **Inspección:** medir y vista de sección.
+- **Planos 2D:** vistas, cotas y cajetín, con exportación a PDF, SVG y DXF.
+- **Importar:** STEP, IGES, Rhino `.3dm`, STL, 3MF, OBJ, PLY, glTF, USD/USDZ, SVG, DXF e imágenes de
+  referencia.
+- **Exportar:** STL, 3MF, OBJ, STEP, IGES, glTF y USDZ; los bocetos, a DXF y SVG.
 
-**Fase 2 (hecha):** herramientas Extruir (boceto o cara, con ángulo de inclinación), Revolución,
-Redondear, Chaflán, Vaciar, Empujar/tirar, Mover, Girar, Escalar, Simetría, Combinar, Relieve y
-patrones rectangulares y circulares, con vista previa en vivo, flecha arrastrable, campos con
-calculadora (admite sumas como «10+5»), acciones sugeridas según la selección, selección
-múltiple y por área.
+El detalle, con el comando del motor que usa cada función, está en
+[`docs/FALTANTES-SHAPR3D.md`](docs/FALTANTES-SHAPR3D.md).
 
-**Fase 3 (hecha):** cotas y restricciones del boceto (`sketch.dimension`,
-`sketch.constraint.*`), recortar/extender/dividir, desfase y transformaciones de curvas,
-importar SVG, proyectar sobre superficies, importar mallas y STEP, exportar (`file.export`).
-
-**Novedades (20–22 de diciembre de 2026):**
-- Barra de iconos con submenús que se abren a la derecha.
-- Patrones en el visor: anillos y flecha arrastrable. **Espaciado** es el ángulo o la distancia
-  entre copias y **Total** el que ocupan todas; en el patrón lineal los botones de eje muestran
-  solo la letra.
-- Cada operación puede crear un **cuerpo nuevo**; se recuperaron las herramientas de arista.
-- Atributos de curvas del boceto, e icono de la app (`AppIcon`).
-- Los toques ya no eligen curvas de boceto que quedan ocultas tras el modelo.
-- Correcciones: refresco selectivo de mallas, FFI más robusto y más tests (`contract.rs` y
-  `CraftPadTests.swift`).
-- **CI** (`.github/workflows/ci.yml`): un solo run por rama (cancela los anteriores), límite de
-  4 h por job y simulador solo para arm64 (el motor no trae x86_64).
-
-**Siguiente**
-1. Editar operaciones del historial (`timeline.edit`) y la barra de retroceso (`timeline.roll_to`).
-2. Arrastrar puntos del boceto con `live: true`, que el motor ya soporta para gestos.
-3. Enviar a Bambu Studio (`file.export` con `lay_on_print_faces`).
-4. Mover el visor a `viewport-gpu` de SolidCraft (wgpu sobre Metal), para tener los mismos
-   colores, secciones y análisis que la app de escritorio.
+**Estado:** el proyecto solo recibe correcciones y mejoras de lo que ya existe; no se planean
+funciones nuevas.
 
 ## Límites conocidos
 
@@ -173,6 +153,8 @@ importar SVG, proyectar sobre superficies, importar mallas y STEP, exportar (`fi
 - El refresco reconstruye las mallas en segundo plano y solo sube buffers GPU de los cuerpos que
   cambiaron; inspecciona solo los bocetos tocados (los demás se cachean).
 - `project.yml` y `CraftPad/Info.plist` se mantienen a mano a la par.
+- El identificador de la app sigue siendo `dev.nicoloaiza.SolidCraftPad`: con otro, iPadOS la instala
+  como una app distinta, sin los diseños guardados.
 
 ## Licencia
 
