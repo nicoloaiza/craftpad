@@ -75,8 +75,8 @@ cargo test -p solidcraft-ffi    # soporte de ejemplo + contrato con el motor (SV
 
 Los tests de `crates/solidcraft-ffi/tests/contract.rs` congelan lo que la app espera del motor
 (ids de curvas SVG, profundidad de undo real, patrones con el original incluido, `body` en
-redondeo/chaflán/vaciado, Coincidente entre líneas/círculos, versión del núcleo, huella de
-mallas), y los de `bracket.rs`, un soporte completo y que el motor traiga sus licencias. Los tests Swift (`ios/CraftPadTests`) cubren la calculadora, el editor de
+redondeo/chaflán/vaciado, Coincidente entre líneas/círculos, huella de mallas), y los de
+`bracket.rs`, un soporte completo, la versión del núcleo y que el motor traiga sus licencias. Los tests Swift (`ios/CraftPadTests`) cubren la calculadora, el editor de
 restricciones, Coincidente, patrones, los avisos de licencia, el objetivo de Extruir/Girar y que el visor Metal cree sus
 pipelines y suba mallas fuera del hilo principal:
 
@@ -92,25 +92,27 @@ xcodebuild -project ios/CraftPad.xcodeproj -scheme CraftPad \
 | **Apple Pencil** | dibuja con la herramienta activa; un toque selecciona cara o arista |
 | Pencil cerca de la pantalla (hover) | vista previa del próximo punto, con imán a la rejilla |
 | Doble toque en el Pencil | cambia a la herramienta anterior |
-| Squeeze (Pencil Pro) | abre la paleta de herramientas |
+| Squeeze (Pencil Pro) | dentro de un boceto, abre la paleta de herramientas |
 | 1 dedo | orbitar |
 | 2 dedos | desplazar y pellizcar para zoom |
 | Botón junto al cubo de vistas | vista isométrica y encuadrar la pieza |
 | Toque con 2 / 3 dedos | deshacer / rehacer |
 | Toque con 1 dedo | seleccionar (funciona sin Pencil) |
+| Doble toque con 1 dedo | encuadrar la pieza |
 | Botón "Dibujar con el dedo" | sin Pencil: 1 dedo dibuja, 2 orbitan, 3 desplazan |
 | Trackpad / ratón | clic selecciona, arrastrar orbita, scroll orbita, pellizco hace zoom |
-| Teclado (modelo) | S boceto, L R C (línea, rectángulo, círculo), E extruir, O revolución, F redondear, H chaflán, K vaciar |
-| Teclado (boceto) | V L A S R C E G O W P (seleccionar y dibujar), F H (redondeo, chaflán), T X D (recortar, extender, dividir), J B I (proyectar, puente, intersección) |
+| Teclado (modelo, sin nada seleccionado) | S boceto, L R C (línea, rectángulo, círculo), E extruir, O revolución, F redondear, H chaflán, K vaciar |
+| Teclado (boceto, sin curvas seleccionadas) | V L A S R C E G O W P (seleccionar y dibujar), F H (redondeo, chaflán), T X D (recortar, extender, dividir), J B I (proyectar, puente, intersección) |
 | Teclado (siempre) | ⌘Z / ⇧⌘Z, ↩ aceptar, Esc cancelar o salir del boceto |
 
 Cuando el Pencil está dibujando, la palma y los dedos apoyados no mueven la vista.
 
 **Modelado:** la barra de iconos de la izquierda cambia según lo que tengas seleccionado: una cara
 ofrece Boceto aquí, Desfasar cara o Vaciar; una arista, Redondear y Chaflán; un cuerpo, Mover/Rotar,
-Escalar o Simetría, y un submenú «Patrón» a la derecha con **Lineal** y **Circular** (también solo
-iconos). El nombre de cada icono aparece al pasar el Pencil o el puntero, con VoiceOver y en la
-ayuda, nunca en línea. El resultado se ve en vivo antes de aceptar (`Session::preview_visible_world`:
+Escalar o Simetría, y un submenú «Patrón» a la derecha con **Lineal** y **Circular**.
+Los submenús muestran el nombre junto a cada icono. En la barra solo hay iconos: el nombre aparece al
+pasar el Pencil o el puntero y al mantener pulsado (sin activar la herramienta), y el último botón de
+la barra muestra u oculta los nombres. El resultado se ve en vivo antes de aceptar (`Session::preview_visible_world`:
 no toca el documento). Los valores se ajustan arrastrando las flechas o el punto naranja, o tocando
 la cifra, que abre la calculadora (admite sumas como «10+5»). Tocar suma o quita elementos de la
 selección, y arrastrar el Pencil sobre el modelo elige las aristas que quedan dentro del recuadro.
@@ -153,7 +155,6 @@ funciones nuevas.
   convendrá hacerla en la GPU.
 - El refresco reconstruye las mallas en segundo plano y solo sube buffers GPU de los cuerpos que
   cambiaron; inspecciona solo los bocetos tocados (los demás se cachean).
-- `project.yml` y `CraftPad/Info.plist` se mantienen a mano a la par.
 - El identificador de la app sigue siendo `dev.nicoloaiza.SolidCraftPad`: con otro, iPadOS la instala
   como una app distinta, sin los diseños guardados.
 
