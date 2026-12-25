@@ -26,9 +26,6 @@ targets:
     dependencies:
       - framework: ../build/CraftPadCore.xcframework
         embed: false
-    resources:
-      - path: CraftPad/PrivacyInfo.xcprivacy
-        buildPhase: resources
     # DEVELOPMENT_TEAM comes from ios/Local.xcconfig (not in git), included by Signing.xcconfig.
     configFiles:
       Debug: Signing.xcconfig

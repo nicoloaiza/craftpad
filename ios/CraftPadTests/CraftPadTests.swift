@@ -392,6 +392,11 @@ final class CraftPadTests: XCTestCase {
         XCTAssertNotNil(renderer.bounds)
         renderer.selection = (0..<8).map { .face(body: "Quad", face: UInt32($0), point: .zero, normal: [0, 0, 1]) }
         XCTAssertEqual(renderer.selection.count, 8)
+        // The last body gone: nothing left to frame.
+        renderer.setMeshes([])
+        let gone = Date().addingTimeInterval(2)
+        while renderer.bounds != nil, Date() < gone { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+        XCTAssertNil(renderer.bounds, "an empty design keeps no bounds of a deleted body")
     }
 
     func testPrivacyManifestDeclaresTheRequiredReasons() throws {
@@ -440,8 +445,6 @@ final class CraftPadTests: XCTestCase {
         XCTAssertEqual(geometry.curveSegments.count, geometry.curveIDs.count)
     }
 
-    /// A filleted and shelled ellipse overflows the half megabyte of a dispatch queue's stack,
-    /// which ends the process: building it and opening it again must work on the engine's thread.
     func testOpenDocumentRegistryAllowsOneEditorPerDesign() {
         let url = URL(fileURLWithPath: "/tmp/craftpad-registry-\(UUID().uuidString).sc")
         XCTAssertTrue(OpenDocumentRegistry.shared.claim(url))
@@ -457,6 +460,50 @@ final class CraftPadTests: XCTestCase {
         XCTAssertFalse(ViewportPicker.rayHitsBox(down, [10, 10, -5], [20, 20, 5]), "a ray outside the box must miss")
         let diagonal = Ray(origin: [0, 0, 10], direction: [1, 0, -1])
         XCTAssertTrue(ViewportPicker.rayHitsBox(diagonal, [4, -1, 4], [6, 1, 6]))
+    }
+
+    /// Zoomed into a big body some of its box's corners are behind the eye: skipping bodies by
+    /// their box must never lose an edge that is on the screen.
+    func testEdgesArePickedWithPartOfTheBodyBehindTheEye() {
+        // Short edges all over the top of a 200 mm body, as the rims of its holes.
+        var points: [Float] = [], starts: [UInt32] = []
+        for x in stride(from: -95, through: 95, by: 10) {
+            for y in stride(from: -95, through: 95, by: 10) {
+                starts.append(UInt32(points.count / 3))
+                points += [Float(x - 3), Float(y - 2), 100, Float(x + 3), Float(y + 2), 100]
+            }
+        }
+        func body(_ lo: [Double], _ hi: [Double]) -> BodyMesh {
+            BodyMesh(name: "Grande", positions: [], normals: [], indices: [], triangleFaces: [],
+                     edgePoints: points, edgeStarts: starts, color: [0.7, 0.7, 0.7], opacity: 1, isMesh: false,
+                     boundsMin: lo.map { .init($0) }, boundsMax: hi.map { .init($0) }, fingerprint: 1)
+        }
+        let boxed = body([-100, -100, 0], [100, 100, 100])
+        // The same edges with no box to skip them by.
+        let unboxed = body([], [])
+        let size = CGSize(width: 1200, height: 800)
+        var picked = 0, lost = 0
+        for yaw in stride(from: -3.1, through: 3.1, by: 0.62) {
+            for pitch in [0.1, 0.4, 0.8] {
+                for distance in [25.0, 100] {
+                    var camera = OrbitCamera()
+                    camera.yaw = yaw
+                    camera.pitch = pitch
+                    camera.distance = distance
+                    camera.target = [-50, -25, 100]
+                    for x in stride(from: 50.0, to: 1200, by: 100) {
+                        for y in stride(from: 50.0, to: 800, by: 100) {
+                            let tap = CGPoint(x: x, y: y)
+                            guard ViewportPicker.nearestEdge(to: tap, in: size, camera: camera, meshes: [unboxed], within: 20) != nil else { continue }
+                            picked += 1
+                            if ViewportPicker.nearestEdge(to: tap, in: size, camera: camera, meshes: [boxed], within: 20) == nil { lost += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        XCTAssertGreaterThan(picked, 200, "the sample has edges to pick")
+        XCTAssertEqual(lost, 0)
     }
 
     func testRendererBoundsIncludeReusedBodies() {
@@ -482,6 +529,8 @@ final class CraftPadTests: XCTestCase {
         XCTAssertEqual(second.1?.1.x ?? -1, 210, accuracy: 0.01, "the moved body's new bounds count")
     }
 
+    /// A filleted and shelled ellipse overflows the half megabyte of a dispatch queue's stack,
+    /// which ends the process: building it and opening it again must work on the engine's thread.
     func testEngineThreadHasRoomForADeepDesign() throws {
         let worker = EngineWorker(name: "prueba.motor")
         let done = expectation(description: "built and reopened")
@@ -551,6 +600,29 @@ final class CraftPadTests: XCTestCase {
             }
             return nil
         }
+    }
+
+    /// A design that could not be read once (iCloud still bringing it) is tried again; one drawn
+    /// is kept on disk, and only the newest ones.
+    func testThumbnailsRetryAnUnreadFileAndStayOnDisk() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("miniaturas-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("Pieza.sc")
+        let missing = await ThumbnailLoader.shared.image(for: url, modified: nil)
+        XCTAssertNil(missing)
+        let engine = try CraftEngine.newDesign(name: "Pieza")
+        _ = try engine.execute(command: "solid.box", paramsJson: #"{"length":10,"width":10,"height":10,"operation":"new"}"#)
+        try engine.saveDesign().write(to: url)
+        let drawn = await ThumbnailLoader.shared.image(for: url, modified: nil)
+        let image = try XCTUnwrap(drawn, "the first failure must not last")
+
+        let folder = dir.appendingPathComponent("cache")
+        let store = ThumbnailStore(folder: folder, limit: 2)
+        XCTAssertNil(store.image("a"))
+        for key in ["a", "b", "c"] { store.save(image, key); try await Task.sleep(nanoseconds: 20_000_000) }
+        XCTAssertNil(store.image("a"), "the oldest leaves")
+        XCTAssertEqual(ThumbnailStore(folder: folder).image("c")?.size, image.size, "still there after a launch")
     }
 }
 
@@ -1282,5 +1354,42 @@ final class CraftPadTests: XCTestCase {
         for _ in 0..<200 { undo.undo(); try await Task.sleep(nanoseconds: 1_000_000) }
         try await b.settle()
         XCTAssertEqual(b.store.meshes.count, 10)
+    }
+
+    /// The sheet's PDF is read back and removed, and leaving a drawing half opened leaves
+    /// neither the spinner nor a message behind.
+    func testDrawingsLeaveNoFilesNorSpinner() async throws {
+        let b = try await Bench()
+        _ = try await b.box(V(0, 0, 0), V(20, 30, 10))
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Planos", isDirectory: true)
+        func files() -> Set<String> { Set((try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []) }
+        func until(_ what: String, _ done: () -> Bool) async throws {
+            for _ in 0..<1000 where !done() { try await Task.sleep(nanoseconds: 10_000_000) }
+            XCTAssertTrue(done(), what)
+        }
+        let before = files()
+        b.store.createDrawing(.a4)
+        XCTAssertTrue(b.store.drawingBusy, "the spinner shows at once")
+        try await until("the drawing is drawn") { b.store.drawingPDF != nil && !b.store.drawingBusy }
+        await b.store.reloadDrawing()
+        XCTAssertEqual(files(), before, "no PDF stays behind")
+        let made = try XCTUnwrap(b.store.openDrawing)
+        b.store.closeDrawing()
+        try await until("it closes") { b.store.openDrawing == nil && !b.store.drawings.isEmpty }
+
+        // Another one begun and left at once.
+        b.store.createDrawing(.a4)
+        b.store.closeDrawing()
+        XCTAssertFalse(b.store.drawingBusy, "nobody owns the spinner any more")
+        try await Task.sleep(nanoseconds: 1_500_000_000)
+        XCTAssertFalse(b.store.drawingBusy)
+        XCTAssertNil(b.store.openDrawing)
+        XCTAssertNil(b.store.message)
+
+        // Deleting one while another opens does not stop the opening.
+        try await until("the list is there") { b.store.drawings.count > 1 }
+        b.store.openDrawing(made)
+        b.store.deleteDrawing(try XCTUnwrap(b.store.drawings.first { $0.id != made.id }))
+        try await until("it opens") { b.store.openDrawing?.id == made.id }
     }
 }
