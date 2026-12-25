@@ -417,15 +417,20 @@ fn set_fingerprint(pairs: &[(String, u64)]) -> u64 {
     h.finish()
 }
 
-/// One body's display buffers. `triangles` counts across a whole call, against [`MAX_TRIANGLES`].
-fn body_mesh(body: &solidcraft_engine::doc::ModelBody, triangles: &mut usize, color: [f32; 3], opacity: f32, fingerprint: u64) -> Result<BodyMesh, CraftError> {
-    let mesh = body.mesh();
-    *triangles = triangles.saturating_add(mesh.triangles.len());
-    if *triangles > MAX_TRIANGLES {
+/// Adds one body's triangles to a call's total, refusing the design past `limit`.
+fn count_triangles(total: &mut usize, triangles: usize, limit: usize) -> Result<(), CraftError> {
+    *total = total.saturating_add(triangles);
+    if *total > limit {
         return Err(CraftError::TooLarge {
-            message: format!("the design has more than {MAX_TRIANGLES} triangles to draw"),
+            message: format!("the design has more than {limit} triangles to draw"),
         });
     }
+    Ok(())
+}
+
+/// One body's display buffers.
+fn body_mesh(body: &solidcraft_engine::doc::ModelBody, color: [f32; 3], opacity: f32, fingerprint: u64) -> BodyMesh {
+    let mesh = body.mesh();
     let mut positions = Vec::with_capacity(mesh.positions.len() * 3);
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
@@ -465,7 +470,7 @@ fn body_mesh(body: &solidcraft_engine::doc::ModelBody, triangles: &mut usize, co
             push3(&mut edge_points, p.x, p.y, p.z);
         }
     }
-    Ok(BodyMesh {
+    BodyMesh {
         name: body.name.clone(),
         positions,
         normals,
@@ -479,6 +484,43 @@ fn body_mesh(body: &solidcraft_engine::doc::ModelBody, triangles: &mut usize, co
         bounds_min,
         bounds_max,
         fingerprint,
+    }
+}
+
+/// [`CraftEngine::display_meshes_delta`] against a triangle limit.
+fn meshes_delta(session: &Session, known: &std::collections::HashMap<String, u64>, limit: usize) -> Result<MeshDelta, CraftError> {
+    let world = session.world_state()?;
+    let mut upserts = Vec::new();
+    let mut order = Vec::new();
+    let mut pairs = Vec::new();
+    let mut triangles = 0usize;
+    for body in &world.bodies {
+        if !session.body_visible(&body.name) {
+            continue;
+        }
+        let shown = session.display_opacity(&body.name) as f32;
+        if shown <= 0.0 {
+            continue;
+        }
+        let (fp, color, opacity) = body_fingerprint(&session.doc, body, shown);
+        pairs.push((body.name.clone(), fp));
+        order.push(body.name.clone());
+        // Counted whether it is sent or not: the app keeps the unchanged ones in memory too, and
+        // the design must reach the limit here exactly when reopening it would.
+        count_triangles(&mut triangles, body.mesh().triangles.len(), limit)?;
+        if known.get(&body.name) == Some(&fp) {
+            continue;
+        }
+        upserts.push(body_mesh(body, color, opacity, fp));
+    }
+    let present: std::collections::HashSet<&str> = order.iter().map(|s| s.as_str()).collect();
+    let mut removed: Vec<String> = known.keys().filter(|k| !present.contains(k.as_str())).cloned().collect();
+    removed.sort();
+    Ok(MeshDelta {
+        upserts,
+        removed,
+        order,
+        fingerprint: set_fingerprint(&pairs),
     })
 }
 
@@ -496,7 +538,8 @@ fn preview_meshes_from(session: &Session, commands: &[(String, Value)]) -> Resul
             continue;
         }
         let (fp, color, opacity) = body_fingerprint(&preview.doc, body, shown);
-        out.push(body_mesh(body, &mut triangles, color, opacity, fp)?);
+        count_triangles(&mut triangles, body.mesh().triangles.len(), MAX_TRIANGLES)?;
+        out.push(body_mesh(body, color, opacity, fp));
     }
     Ok(out)
 }
@@ -599,7 +642,8 @@ impl CraftEngine {
                 continue;
             }
             let (fp, color, opacity) = body_fingerprint(&session.doc, body, shown);
-            out.push(body_mesh(body, &mut triangles, color, opacity, fp)?);
+            count_triangles(&mut triangles, body.mesh().triangles.len(), MAX_TRIANGLES)?;
+            out.push(body_mesh(body, color, opacity, fp));
         }
         Ok(out)
     }
@@ -609,37 +653,7 @@ impl CraftEngine {
     /// never cross Rust → UniFFI → Swift again.
     pub fn display_meshes_delta(&self, known_json: String) -> Result<MeshDelta, CraftError> {
         let known: std::collections::HashMap<String, u64> = serde_json::from_str(&known_json).map_err(|e| CraftError::Json { message: e.to_string() })?;
-        let session = self.lock()?;
-        let world = session.world_state()?;
-        let mut upserts = Vec::new();
-        let mut order = Vec::new();
-        let mut pairs = Vec::new();
-        let mut triangles = 0usize;
-        for body in &world.bodies {
-            if !session.body_visible(&body.name) {
-                continue;
-            }
-            let shown = session.display_opacity(&body.name) as f32;
-            if shown <= 0.0 {
-                continue;
-            }
-            let (fp, color, opacity) = body_fingerprint(&session.doc, body, shown);
-            pairs.push((body.name.clone(), fp));
-            order.push(body.name.clone());
-            if known.get(&body.name) == Some(&fp) {
-                continue;
-            }
-            upserts.push(body_mesh(body, &mut triangles, color, opacity, fp)?);
-        }
-        let present: std::collections::HashSet<&str> = order.iter().map(|s| s.as_str()).collect();
-        let mut removed: Vec<String> = known.keys().filter(|k| !present.contains(k.as_str())).cloned().collect();
-        removed.sort();
-        Ok(MeshDelta {
-            upserts,
-            removed,
-            order,
-            fingerprint: set_fingerprint(&pairs),
-        })
+        meshes_delta(&*self.lock()?, &known, MAX_TRIANGLES)
     }
 
     /// A cheap fingerprint of the visible bodies as drawn (identity of each cached mesh, its
@@ -1017,5 +1031,35 @@ pub fn engine_licences() -> EngineLicences {
         mit: licences::LICENSE_MIT.to_owned(),
         apache: licences::LICENSE_APACHE.to_owned(),
         third_party: licences::THIRD_PARTY.to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// An unchanged body still counts: otherwise a design grows past the limit one body at a
+    /// time, unnoticed, and then shows nothing when it is opened again.
+    #[test]
+    fn the_triangle_limit_counts_unchanged_bodies() {
+        let e = CraftEngine::new_design(String::new()).unwrap();
+        for x in [0, 50] {
+            let p = json!({"length": 10, "width": 10, "height": 10, "center": [x, 0, 5], "operation": "new"});
+            e.execute("solid.box".into(), p.to_string()).unwrap();
+        }
+        let meshes = e.display_meshes().unwrap();
+        assert_eq!(meshes.len(), 2);
+        let total: usize = meshes.iter().map(|m| m.triangle_faces.len()).sum();
+        let first = std::collections::HashMap::from([(meshes[0].name.clone(), meshes[0].fingerprint)]);
+        let session = e.lock().unwrap();
+        assert_eq!(meshes_delta(&session, &first, total).unwrap().upserts.len(), 1);
+        let none = std::collections::HashMap::new();
+        for known in [&first, &none] {
+            assert!(
+                matches!(meshes_delta(&session, known, total - 1), Err(CraftError::TooLarge { .. })),
+                "refused alike with a body already known and on reopening"
+            );
+        }
     }
 }
