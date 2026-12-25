@@ -44,9 +44,9 @@ extension EngineStore {
         if measuring { stopMeasure() }
         cancelTool()
         let epoch = nextDrawingEpoch()
+        drawingBusy = true
         Task {
             do {
-                drawingBusy = true
                 defer { if self.isDrawingEpoch(epoch) { drawingBusy = false } }
                 let name = "Plano \(drawings.count + 1)"
                 let made = try await engineCall("drawing.create", ["name": name, "template": paper.template, "standard_views": true, "reply": "short"])
@@ -56,13 +56,17 @@ extension EngineStore {
                     var p: [String: Any] = ["sheet": sheet, "orientation": portrait ? "portrait" : "landscape"]
                     if paper == .letter { p["size"] = paper.size }
                     _ = try await engineCall("drawing.sheet.set", p)
+                    // Another drawing was opened meanwhile: these commands would land on it.
+                    guard self.isDrawingEpoch(epoch) else { return }
                 }
                 // Hidden edges dashed, as a workshop drawing has them.
                 let ins = try await engineCall("drawing.inspect").reply
+                guard self.isDrawingEpoch(epoch) else { return }
                 let sheetInfo = (ins["sheets"] as? [[String: Any]])?.first
                 let views = sheetInfo?["views"] as? [[String: Any]] ?? []
                 if let base = views.first(where: { $0["kind"] as? String == "base" })?["id"] as? String {
                     _ = try? await engineCall("drawing.view.edit", ["view": base, "set": ["visual_style": "visible_hidden"]])
+                    guard self.isDrawingEpoch(epoch) else { return }
                 }
                 await composeTitleCells()
                 guard self.isDrawingEpoch(epoch) else { return }
@@ -73,6 +77,7 @@ extension EngineStore {
                 await reloadDrawing()
                 loadDrawings()
             } catch {
+                guard self.isDrawingEpoch(epoch) else { return }
                 message = (error as? DrawingFailure)?.text ?? "No se pudo crear el plano."
             }
         }
@@ -93,6 +98,7 @@ extension EngineStore {
                 showDrawings = false
                 await reloadDrawing()
             } catch {
+                guard self.isDrawingEpoch(epoch) else { return }
                 message = (error as? DrawingFailure)?.text ?? "No se pudo abrir el plano."
             }
         }
@@ -115,11 +121,10 @@ extension EngineStore {
     }
 
     func deleteDrawing(_ d: DrawingSummary) {
-        let epoch = nextDrawingEpoch()
+        // Not a new epoch: a drawing being made or opened meanwhile goes on.
         Task {
             do {
                 _ = try await engineCall("drawing.delete", ["drawing": d.id])
-                guard self.isDrawingEpoch(epoch) else { return }
                 loadDrawings()
             } catch {
                 message = (error as? DrawingFailure)?.text ?? "No se pudo eliminar el plano."
@@ -163,12 +168,16 @@ extension EngineStore {
             let dir = FileManager.default.temporaryDirectory.appendingPathComponent("Planos", isDirectory: true)
                 .appendingPathComponent(UUID().uuidString, isDirectory: true)
             try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            // Only read back below: without this every redraw of the sheet left one behind.
+            defer { try? FileManager.default.removeItem(at: dir) }
             let url = dir.appendingPathComponent("craftpad-plano.pdf")
             _ = try await engineCall("drawing.export", ["sheet": sid, "format": "pdf", "path": url.path, "stamp": false])
             guard current() else { return }
             drawingPDF = try? Data(contentsOf: url)
             if let picked = drawingPicked { drawingPicked = drawingObjects.first { $0.id == picked.id } }
         } catch {
+            // Closed meanwhile: the engine has no drawing open, which is no news to anyone.
+            guard current() else { return }
             message = (error as? DrawingFailure)?.text ?? "No se pudo dibujar el plano."
         }
     }
@@ -184,6 +193,7 @@ extension EngineStore {
             await reloadDrawing()
             return r.reply
         } catch {
+            guard isDrawingEpoch(epoch) else { return nil }
             message = (error as? DrawingFailure)?.text ?? "No se pudo cambiar el plano."
             return nil
         }
@@ -196,7 +206,12 @@ extension EngineStore {
         Task {
             await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                 worker.async {
-                    for _ in 0..<steps { try? box.engine.undo() }
+                    for _ in 0..<steps {
+                        do { try box.engine.undo() } catch {
+                            CraftLog.engine.error("Drawing undo: \(String(describing: error), privacy: .public)")
+                            break
+                        }
+                    }
                     cont.resume()
                 }
             }
@@ -253,7 +268,7 @@ extension EngineStore {
             await previous?.value
             guard self.isDrawingEpoch(epoch) else { return }
             drawingBusy = true
-            defer { drawingBusy = false }
+            defer { if self.isDrawingEpoch(epoch) { drawingBusy = false } }
             switch drawingMode {
             case .select, .move:
                 let hit = try? await engineCall("drawing.scene.hit", ["sheet": sheet, "point_mm": point, "band_mm": band]).reply
@@ -348,7 +363,8 @@ extension EngineStore {
     /// A file name from iPad can come decomposed (n + combining tilde), which the sheet's
     /// lettering draws over the next letter («Disenõ»): the title block gets the composed form.
     func composeTitleCells() async {
-        guard let ins = try? await engineCall("drawing.inspect").reply,
+        let epoch = drawingEpoch
+        guard let ins = try? await engineCall("drawing.inspect").reply, isDrawingEpoch(epoch),
               let sheet = (ins["sheets"] as? [[String: Any]])?.first, let sid = sheet["id"] as? String else { return }
         var fixed: [String: Any] = [:]
         for c in sheet["title_block_cells"] as? [[String: Any]] ?? [] {

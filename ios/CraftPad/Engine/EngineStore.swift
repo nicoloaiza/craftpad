@@ -3784,6 +3784,8 @@ final class EngineStore: ObservableObject {
         drawingEpoch += 1
         drawingTapTask?.cancel()
         drawingTapTask = nil
+        // Whatever was in flight no longer owns the spinner.
+        drawingBusy = false
         return drawingEpoch
     }
     var drawingTapTask: Task<Void, Never>?
