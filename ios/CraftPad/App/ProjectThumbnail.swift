@@ -1,4 +1,5 @@
 import CoreGraphics
+import CryptoKit
 import UIKit
 import simd
 
@@ -10,6 +11,8 @@ final class ThumbnailLoader {
     /// Drawing a preview opens the design, so it needs the engine's deep stack (see EngineWorker).
     private let queue = EngineWorker(name: "craftpad.project-thumbnails", qos: .utility)
     private let guardrail = ThumbnailGuard()
+    /// Kept between launches, so Home does not open every design again to draw its card.
+    private let store = ThumbnailStore()
     private let lock = NSLock()
     private var inFlight: [String: [(UIImage?) -> Void]] = [:]
     private var failed = Set<String>()
@@ -49,7 +52,14 @@ final class ThumbnailLoader {
 
         queue.async { [weak self] in
             guard let self else { return }
-            let image = self.guardrail.run(key) { ProjectThumbnail.render(url) }
+            var drawn = self.store.image(key).map(ProjectThumbnail.Outcome.image)
+            if drawn == nil {
+                drawn = self.guardrail.run(key) { ProjectThumbnail.render(url) }
+                if case .image(let image)? = drawn { self.store.save(image, key) }
+            }
+            let outcome = drawn ?? .undrawable
+            var image: UIImage?
+            if case .image(let made) = outcome { image = made }
             if image == nil { CraftLog.io.warning("No thumbnail for \(url.lastPathComponent, privacy: .public)") }
             DispatchQueue.main.async {
                 if let image {
@@ -57,7 +67,8 @@ final class ThumbnailLoader {
                 }
                 self.lock.lock()
                 let callbacks = self.inFlight.removeValue(forKey: key) ?? []
-                if image == nil { self.failed.insert(key) }
+                // A file that could not be read (still coming down from iCloud, say) is tried again.
+                if case .undrawable = outcome { self.failed.insert(key) }
                 self.lock.unlock()
                 for callback in callbacks { callback(image) }
             }
@@ -100,24 +111,80 @@ final class ThumbnailGuard {
     }
 }
 
+/// The previews on disk, in Caches: one PNG per design and date, so a saved design gets a new one.
+/// Used from the thumbnails' own thread only.
+final class ThumbnailStore {
+    private let folder: URL
+    private let limit: Int
+
+    init(folder: URL? = nil, limit: Int = 300) {
+        let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+        self.folder = folder ?? caches.appendingPathComponent("miniaturas-v1", isDirectory: true)
+        self.limit = limit
+    }
+
+    private func file(_ key: String) -> URL {
+        // Without the app's container, whose path changes with an update.
+        let own = key.replacingOccurrences(of: NSHomeDirectory(), with: "")
+        let name = SHA256.hash(data: Data(own.utf8)).map { String(format: "%02x", $0) }.joined()
+        return folder.appendingPathComponent(name + ".png")
+    }
+
+    func image(_ key: String) -> UIImage? {
+        guard let data = try? Data(contentsOf: file(key)) else { return nil }
+        return UIImage(data: data)?.preparingForDisplay()
+    }
+
+    func save(_ image: UIImage, _ key: String) {
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try image.pngData()?.write(to: file(key), options: .atomic)
+            prune()
+        } catch {
+            CraftLog.io.warning("Thumbnail not kept: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// The oldest go first once there are too many: earlier dates of a design, or deleted ones.
+    private func prune() {
+        let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        guard files.count > limit else { return }
+        func date(_ url: URL) -> Date {
+            (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate ?? .distantPast
+        }
+        for old in files.map({ ($0, date($0)) }).sorted(by: { $0.1 < $1.1 }).prefix(files.count - limit) {
+            try? FileManager.default.removeItem(at: old.0)
+        }
+    }
+}
+
 /// Draws a small preview of a `.sc` design with Core Graphics: the bodies shaded and edged like
 /// the viewport, or the sketch curves for a sketch-only design.
 enum ProjectThumbnail {
     static let size = CGSize(width: 480, height: 300)
 
-    static func render(_ url: URL) -> UIImage? {
+    enum Outcome {
+        case image(UIImage)
+        /// The design itself has no preview: too big, or the engine cannot open or mesh it.
+        case undrawable
+        /// The file could not be read this time.
+        case unreadable
+    }
+
+    static func render(_ url: URL) -> Outcome {
         // Huge designs are not loaded just to draw a card.
         if let values = try? url.resourceValues(forKeys: [.fileSizeKey]),
-           let bytes = values.fileSize, bytes > 120_000_000 { return nil }
-        guard let data = try? Data(contentsOf: url),
-              let engine = try? CraftEngine.openDesign(bytes: data) else { return nil }
-        let meshes = (try? engine.displayMeshes()) ?? []
-        let timeline = (try? engine.timeline()) ?? []
+           let bytes = values.fileSize, bytes > 120_000_000 { return .undrawable }
+        guard let data = try? Data(contentsOf: url) else { return .unreadable }
+        // A failure here is not an empty design: no picture, rather than a wrong one.
+        guard let engine = try? CraftEngine.openDesign(bytes: data),
+              let meshes = try? engine.displayMeshes(),
+              let timeline = try? engine.timeline() else { return .undrawable }
 
         let format = UIGraphicsImageRendererFormat()
         format.scale = 1
         format.opaque = true
-        return UIGraphicsImageRenderer(size: size, format: format).image { context in
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
             let ctx = context.cgContext
             drawBackground(ctx)
             if !meshes.isEmpty {
@@ -126,6 +193,7 @@ enum ProjectThumbnail {
                 drawSketches(engine: engine, timeline: timeline, in: ctx)
             }
         }
+        return .image(image)
     }
 
     // MARK: - Background
