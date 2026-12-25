@@ -1118,7 +1118,7 @@ final class EngineStore: ObservableObject {
                 // Only touch the viewport's meshes when they really changed: a sketch stroke or a
                 // visibility toggle must not rebuild every GPU buffer.
                 if let delta {
-                    if !delta.upserts.isEmpty || !delta.removed.isEmpty {
+                    if !delta.upserts.isEmpty || !delta.removed.isEmpty || delta.order != self.meshes.map(\.name) {
                         var byName = Dictionary(uniqueKeysWithValues: self.meshes.map { ($0.name, $0) })
                         for name in delta.removed { byName.removeValue(forKey: name) }
                         for mesh in delta.upserts { byName[mesh.name] = mesh }

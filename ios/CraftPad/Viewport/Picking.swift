@@ -34,13 +34,15 @@ enum ViewportPicker {
         return true
     }
 
+    /// Where a box falls on the screen, or nil when any corner is behind the eye: the corners
+    /// still in front then say nothing about where the rest of the body is drawn.
     private static func screenBox(_ lo: SIMD3<Double>, _ hi: SIMD3<Double>,
                                   camera: OrbitCamera, size: CGSize) -> CGRect? {
         var rect: CGRect?
         for x in [lo.x, hi.x] {
             for y in [lo.y, hi.y] {
                 for z in [lo.z, hi.z] {
-                    guard let p = camera.project(SIMD3(x, y, z), in: size) else { continue }
+                    guard let p = camera.project(SIMD3(x, y, z), in: size) else { return nil }
                     rect = rect.map { $0.union(CGRect(origin: p, size: .zero)) } ?? CGRect(origin: p, size: .zero)
                 }
             }
@@ -76,9 +78,6 @@ enum ViewportPicker {
             while i + 2 < idx.count {
                 defer { i += 3; tri += 1 }
                 let a = vertex(p, idx[i]), b = vertex(p, idx[i + 1]), c = vertex(p, idx[i + 2])
-                // Cheap per-triangle AABB rejection before Möller–Trumbore.
-                let tlo = simd_min(simd_min(a, b), c), thi = simd_max(simd_max(a, b), c)
-                if !rayHitsBox(ray, tlo, thi) { continue }
                 // Möller–Trumbore.
                 let e1 = b - a, e2 = c - a
                 let h = simd_cross(d, e2)

@@ -274,10 +274,9 @@ final class ViewportRenderer: NSObject, MTKViewDelegate {
                 guard let self, generation == self.meshRequest else { return }
                 let first = self.bounds == nil
                 self.bodies = made
-                if let box {
-                    self.bounds = box
-                    if first { self.onFirstBounds?(box.0, box.1) }
-                }
+                // None once the last body is gone: framing must not aim at a deleted one.
+                self.bounds = box
+                if first, let box { self.onFirstBounds?(box.0, box.1) }
                 self.redrawTarget?.setNeedsDisplay()
             }
         }

@@ -242,7 +242,9 @@ extension EngineStore {
     private func afterImport(before: Set<String>, file: URL, mesh: Bool) {
         let box = self.box
         worker.async {
-            let names = ((try? box.engine.displayMeshes()) ?? []).map(\.name).filter { !before.contains($0) }
+            // The names only: copying every mesh for them was slow, and past the triangle limit
+            // it failed and reported no bodies.
+            let names = ((try? box.engine.bodyList()) ?? []).filter(\.visible).map(\.name).filter { !before.contains($0) }
             Task { @MainActor in
                 self.selection = names.map { .body(name: $0) }
                 if !names.isEmpty { self.openImportScale() }
