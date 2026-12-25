@@ -50,6 +50,7 @@ final class ThumbnailLoader {
         queue.async { [weak self] in
             guard let self else { return }
             let image = self.guardrail.run(key) { ProjectThumbnail.render(url) }
+            if image == nil { CraftLog.io.warning("No thumbnail for \(url.lastPathComponent, privacy: .public)") }
             DispatchQueue.main.async {
                 if let image {
                     self.cache.setObject(image, forKey: key as NSString)

@@ -689,7 +689,12 @@ struct HomeView: View {
                     loading = false
                     library.reload()
                     selection.removeAll()
-                    session = ProjectSession(url: url, engine: box.engine)
+                    guard let opened = ProjectSession(url: url, engine: box.engine) else {
+                        CraftLog.ui.warning("Apertura duplicada bloqueada: \(name, privacy: .public)")
+                        errorMessage = "«\(name)» ya está abierto en otra ventana. Ciérralo allí antes de abrirlo de nuevo."
+                        return
+                    }
+                    session = opened
                 }
             } catch {
                 let message = error.localizedDescription
@@ -712,7 +717,12 @@ struct HomeView: View {
                 let box = EngineTransfer(engine)
                 Task { @MainActor in
                     loading = false
-                    session = ProjectSession(url: url, engine: box.engine)
+                    guard let opened = ProjectSession(url: url, engine: box.engine) else {
+                        CraftLog.ui.warning("Apertura duplicada bloqueada: \(name, privacy: .public)")
+                        errorMessage = "«\(name)» ya está abierto en otra ventana. Ciérralo allí antes de abrirlo de nuevo."
+                        return
+                    }
+                    session = opened
                 }
             } catch {
                 let message = error.localizedDescription

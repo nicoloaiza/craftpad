@@ -1,0 +1,384 @@
+import SwiftUI
+import simd
+
+private extension View {
+    /// A single-key shortcut that can be taken off entirely (not just ignored) while a text
+    /// entry or calculator owns the keyboard.
+    @ViewBuilder func shortcut(_ key: KeyEquivalent, enabled: Bool) -> some View {
+        if enabled { keyboardShortcut(key, modifiers: []) } else { self }
+    }
+}
+
+/// The tools for the mode you are in, as icons: Shapr3D's left bar. Names show on Pencil hover
+/// and pointer hover (`help`), and are read by VoiceOver; menus hold the rest.
+struct IconRail: View {
+    @ObservedObject var store: EngineStore
+
+    var body: some View {
+        let keys = !store.shortcutsBlocked
+        VStack(alignment: .leading, spacing: 4) {
+            if store.sketch != nil {
+                if !store.sketchSelection.isEmpty, store.sketchOp == nil {
+                    SketchSelectionTools(store: store)
+                } else {
+                    // On a short screen (an 11-inch iPad on its side) the drawing tools scroll.
+                    ViewThatFits(in: .vertical) {
+                        sketchTools(keys: keys)
+                        ScrollView(.vertical, showsIndicators: false) { sketchTools(keys: keys) }
+                    }
+                }
+                // No Listo: every change is already in the sketch. A tap on empty space (or
+                // Escape) stops working on it.
+                Button("Salir del boceto") { store.finishSketch() }
+                    .shortcut(.escape, enabled: keys)
+                    .frame(width: 0, height: 0)
+                    .opacity(0)
+                    .accessibilityHidden(true)
+            } else if !store.selection.isEmpty, store.activeTool == nil, store.panel == nil, store.faceTarget == nil {
+                SelectionTools(store: store)
+            } else {
+                IconButton(symbol: "square.and.pencil", title: "Nuevo boceto", selected: store.panel == .newSketch, keyHint: "S") {
+                    store.activeTool = nil
+                    store.panel = store.panel == .newSketch ? nil : .newSketch
+                }
+                .shortcut("s", enabled: keys)
+                // Drawing tools straight away: the stroke makes its sketch (on the face under
+                // it, or on the ground).
+                ForEach(Tool.drawing) { tool in
+                    IconButton(symbol: tool.symbol, title: tool.title, selected: store.tool == tool,
+                               keyHint: Self.hint(Self.key(for: tool))) {
+                        store.panel = nil
+                        store.activeTool = nil
+                        store.selection = []
+                        store.tool = store.tool == tool ? .select : tool
+                    }
+                    .shortcut(Self.key(for: tool), enabled: keys)
+                }
+                RailDivider()
+                ForEach(ToolKind.rail) { kind in
+                    IconButton(symbol: kind.symbol, title: kind.title, selected: store.activeTool?.kind == kind,
+                               enabled: Self.available(kind, store), keyHint: Self.hint(Self.key(for: kind))) {
+                        if store.activeTool?.kind == kind { store.cancelTool() } else { store.open(kind) }
+                    }
+                    .shortcut(Self.key(for: kind), enabled: keys)
+                }
+                IconButton(symbol: "ruler", title: "Medir", selected: store.measuring) { store.toggleMeasure() }
+                RailDivider()
+                // Sketch, Insert, Construct, Transform, Tools, Modes (Constraints only in a sketch).
+                ForEach(Catalog.railMenus) { group in
+                    RailMenu(group: group, store: store)
+                }
+            }
+        }
+        .padding(6)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+    }
+
+    @ViewBuilder private func sketchTools(keys: Bool) -> some View {
+        VStack(spacing: 4) {
+            ForEach(Tool.sketchRail) { tool in
+                IconButton(symbol: tool.symbol, title: tool.title, selected: store.tool == tool,
+                           keyHint: Self.hint(Self.key(for: tool))) { store.tool = tool }
+                    .shortcut(Self.key(for: tool), enabled: keys)
+            }
+            RailDivider()
+            RailMenu(group: Catalog.menus[1], store: store) // constraints
+            IconFlyout(symbol: "waveform.path.ecg", title: "Análisis del boceto", items: [
+                FlyoutItem(symbol: "waveform.path", title: store.showCombs ? "Ocultar peines de curvatura" : "Peines de curvatura",
+                           selected: store.showCombs) { store.showCombs.toggle() },
+                FlyoutItem(symbol: "circle.dashed", title: store.showLooseEnds ? "Ocultar extremos abiertos" : "Extremos abiertos",
+                           selected: store.showLooseEnds) { store.showLooseEnds.toggle() },
+            ], selected: store.showCombs || store.showLooseEnds)
+        }
+    }
+
+    private static func hint(_ key: KeyEquivalent) -> String? {
+        key == " " ? nil : String(key.character)
+    }
+
+    /// A tool is offered once there is something it could work on.
+    private static func available(_ kind: ToolKind, _ store: EngineStore) -> Bool {
+        switch kind {
+        case .extrude: !store.sketchLayers.isEmpty || !store.meshes.isEmpty
+        case .revolve: !store.sketchLayers.isEmpty
+        default: !store.meshes.isEmpty
+        }
+    }
+
+    private static func key(for kind: ToolKind) -> KeyEquivalent {
+        switch kind {
+        case .extrude: "e"
+        case .revolve: "o"
+        case .fillet: "f"
+        case .chamfer: "h"
+        case .shell: "k"
+        default: " "
+        }
+    }
+
+    private static func key(for tool: Tool) -> KeyEquivalent {
+        switch tool {
+        case .select: "v"
+        case .line: "l"
+        case .arc: "a"
+        case .spline: "s"
+        case .rectangle: "r"
+        case .circle: "c"
+        case .ellipse: "e"
+        case .polygon: "g"
+        case .slot: "o"
+        case .text: "w"
+        case .point: "p"
+        case .fillet: "f"
+        case .chamfer: "h"
+        case .project: "j"
+        case .bridge: "b"
+        case .intersect: "i"
+        case .trim: "t"
+        case .extend: "x"
+        case .split: "d"
+        }
+    }
+}
+
+/// Whether an icon sits inside a flyout (a popover clips anything drawn outside it, so a name
+/// cannot be shown inline without resizing the popover).
+struct InFlyoutKey: EnvironmentKey { static let defaultValue = false }
+extension EnvironmentValues {
+    var inFlyout: Bool {
+        get { self[InFlyoutKey.self] }
+        set { self[InFlyoutKey.self] = newValue }
+    }
+}
+
+/// A square icon button for the rail, 46 points: big enough for a finger, small enough that
+/// the whole rail fits beside the model. Its name is never shown inline: a hover or a long
+/// press shows a tooltip beside it (except inside a flyout, which clips its popover), and
+/// VoiceOver always reads the name and whether the tool is selected.
+struct IconButton: View {
+    let symbol: String
+    let title: String
+    var selected = false
+    var enabled = true
+    var tint: Color = .accentColor
+    var keyHint: String? = nil
+    let action: () -> Void
+
+    @Environment(\.inFlyout) private var inFlyout
+    @State private var tip = false
+    @State private var hoverTask: Task<Void, Never>?
+    @State private var pressedForTip = false
+
+    private var color: Color { selected ? tint : (tint == .accentColor ? Color.primary : tint) }
+
+    var body: some View {
+        Button {
+            // A long press only shows the name: it does not also run the tool.
+            if pressedForTip { pressedForTip = false; return }
+            tip = false
+            action()
+        } label: {
+            Image(systemName: symbol)
+                .font(.system(size: 19, weight: .medium))
+                .frame(width: 46, height: 46)
+                .background(selected ? tint.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 11))
+                .foregroundStyle(color)
+                .contentShape(RoundedRectangle(cornerRadius: 11))
+        }
+        .buttonStyle(.plain)
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 11))
+        .hoverEffect(.highlight)
+        .onHover { inside in
+            hoverTask?.cancel()
+            if inside, !inFlyout {
+                hoverTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(300))
+                    if !Task.isCancelled { withAnimation(.easeOut(duration: 0.12)) { tip = true } }
+                }
+            } else {
+                withAnimation(.easeOut(duration: 0.1)) { tip = false }
+            }
+        }
+        .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
+            guard !inFlyout else { return }
+            pressedForTip = true
+            withAnimation(.easeOut(duration: 0.12)) { tip = true }
+            hoverTask?.cancel()
+            hoverTask = Task { @MainActor in
+                try? await Task.sleep(for: .seconds(1.6))
+                if !Task.isCancelled { tip = false }
+                pressedForTip = false
+            }
+        })
+        .overlay(alignment: .leading) {
+            if tip, !inFlyout {
+                RailTooltip(title: title, keyHint: keyHint)
+                    .offset(x: 60)
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+        .zIndex(tip ? 1 : 0)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.3)
+        .help(title)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? [.isSelected] : [])
+    }
+}
+
+/// The name beside a rail icon, with its key if it has one.
+struct RailTooltip: View {
+    let title: String
+    var keyHint: String?
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Text(title).font(.footnote.weight(.semibold))
+            if let keyHint {
+                Text(keyHint.uppercased())
+                    .font(.caption2.monospaced().weight(.semibold))
+                    .padding(.horizontal, 5).padding(.vertical, 1)
+                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 4))
+            }
+        }
+        .fixedSize()
+        .padding(.horizontal, 10).padding(.vertical, 6)
+        .background(.regularMaterial, in: Capsule())
+        .overlay(Capsule().strokeBorder(.separator, lineWidth: 0.5))
+        .shadow(color: .black.opacity(0.12), radius: 6, y: 2)
+    }
+}
+
+/// One of the menus, as a rail icon: its entries open beside it, to the right, as icons.
+struct RailMenu: View {
+    let group: MenuGroup
+    @ObservedObject var store: EngineStore
+
+    var body: some View {
+        IconFlyout(symbol: group.symbol, title: group.title,
+                   items: group.entries.map { entry in
+                       FlyoutItem(symbol: entry.symbol, title: entry.ready ? entry.title : "\(entry.title) · próximamente",
+                                  enabled: entry.ready, destructive: entry.symbol == "trash") { entry.run(store) }
+                   })
+    }
+}
+
+/// One icon of a flyout.
+struct FlyoutItem: Identifiable {
+    let symbol: String
+    let title: String
+    var enabled = true
+    var destructive = false
+    var selected = false
+    let action: @MainActor () -> Void
+    var id: String { title + symbol }
+}
+
+/// A rail icon whose choices open to its right, as a column of icons (names on hover and for
+/// VoiceOver), and close once one is picked.
+struct IconFlyout: View {
+    let symbol: String
+    let title: String
+    let items: [FlyoutItem]
+    var selected = false
+    @State private var open = false
+
+    var body: some View {
+        IconButton(symbol: symbol, title: title, selected: selected || open) { open.toggle() }
+            .overlay(alignment: .bottomTrailing) {
+                Image(systemName: "arrowtriangle.right.fill")
+                    .font(.system(size: 5)).foregroundStyle(.secondary).padding(4)
+                    .allowsHitTesting(false)
+            }
+            .popover(isPresented: $open, attachmentAnchor: .rect(.bounds), arrowEdge: .leading) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(items) { item in
+                        IconButton(symbol: item.symbol, title: item.title, selected: item.selected,
+                                   tint: item.destructive ? .red : .accentColor) {
+                            open = false
+                            item.action()
+                        }
+                        .opacity(item.enabled ? 1 : 0.4)
+                    }
+                }
+                .padding(6)
+                .environment(\.inFlyout, true)
+                .transaction { $0.animation = nil }
+                .presentationCompactAdaptation(.popover)
+            }
+    }
+}
+
+struct RailDivider: View {
+    var body: some View { Divider().frame(width: 30).padding(.vertical, 2) }
+}
+
+/// A tool: icon with its name under it, 76 × 64 points.
+struct ToolButton: View {
+    let symbol: String
+    let title: String
+    var selected = false
+    var enabled = true
+    var tint: Color = .accentColor
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: symbol).font(.system(size: 22, weight: .medium))
+                Text(title).font(.caption2.weight(.medium)).lineLimit(1).minimumScaleFactor(0.8)
+            }
+            .frame(width: 76, height: 64)
+            .background(selected ? tint.opacity(0.18) : .clear, in: RoundedRectangle(cornerRadius: 14))
+            .foregroundStyle(selected ? tint : (tint == .accentColor ? .primary : tint))
+        }
+        .buttonStyle(.plain)
+        .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 14))
+        .hoverEffect(.highlight) // Pencil hover and the trackpad pointer light it up
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.35)
+    }
+}
+
+/// Pencil Pro squeeze palette.
+struct ToolPalette: View {
+    @ObservedObject var store: EngineStore
+    let dismiss: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            ForEach(Tool.drawing) { tool in
+                ToolButton(symbol: tool.symbol, title: tool.title, selected: store.tool == tool) {
+                    store.tool = tool
+                    dismiss()
+                }
+            }
+        }
+        .padding(12)
+        .background(.thickMaterial, in: Capsule())
+        .shadow(radius: 12)
+    }
+}
+
+// MARK: - Top: what to do next
+
+/// One line saying what the next step is, worked out from where the design is.
+
+/// The left bar's single «Patrón» entry: Lineal and Circular open to its right, as icons.
+struct PatternChoiceRows: View {
+    @ObservedObject var store: EngineStore
+    let isSketch: Bool
+
+    var body: some View {
+        IconFlyout(symbol: "square.grid.3x3", title: "Patrón", items: [
+            FlyoutItem(symbol: ToolKind.patternLinear.symbol, title: "Patrón lineal") {
+                store.open(isSketch ? .sketchPatternLinear : .patternLinear)
+            },
+            FlyoutItem(symbol: ToolKind.patternCircular.symbol, title: "Patrón circular") {
+                store.open(isSketch ? .sketchPatternCircular : .patternCircular)
+            },
+        ], selected: [.patternLinear, .patternCircular, .sketchPatternLinear, .sketchPatternCircular]
+            .contains(store.activeTool?.kind))
+    }
+}

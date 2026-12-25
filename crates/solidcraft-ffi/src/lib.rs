@@ -15,8 +15,8 @@
 //! background actor: commands can take a long time and the main thread must stay free for
 //! touch and Pencil input.
 
-use std::sync::{Arc, Mutex, MutexGuard};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 use solidcraft_engine::Session;
@@ -77,6 +77,23 @@ pub struct BodyMesh {
     pub opacity: f32,
     /// A mesh body (an imported STL, OBJ…): no B-rep, so no fillets or shells until converted.
     pub is_mesh: bool,
+    /// Axis-aligned bounds of `positions` (x, y, z per corner), so the app can centre a
+    /// selection without copying the vertex buffer.
+    pub bounds_min: Vec<f32>,
+    pub bounds_max: Vec<f32>,
+    /// Identity of this body's geometry and appearance, stable across undo/redo and rebuilds.
+    pub fingerprint: u64,
+}
+
+/// Only the bodies whose geometry or appearance changed since the app's last set.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct MeshDelta {
+    pub upserts: Vec<BodyMesh>,
+    pub removed: Vec<String>,
+    /// Names of every visible body, in the model's order.
+    pub order: Vec<String>,
+    /// Fingerprint of the whole visible set (ordered name and body fingerprint pairs).
+    pub fingerprint: u64,
 }
 
 /// One closed region of a sketch, as the solver found it: the outlines a tap is tested against
@@ -101,7 +118,7 @@ fn sample_loop(l: &cad_values::Loop2) -> Vec<f32> {
         while pts.len() > 1 {
             pts = pts.windows(2).map(|w| (w[0].0 + (w[1].0 - w[0].0) * t, w[0].1 + (w[1].1 - w[0].1) * t)).collect();
         }
-        pts[0]
+        pts.first().copied().unwrap_or((0.0, 0.0))
     }
     const STEPS: usize = 24;
     let mut out = Vec::new();
@@ -112,7 +129,11 @@ fn sample_loop(l: &cad_values::Loop2) -> Vec<f32> {
                 push(&mut out, b.x, b.y);
             }
             Seg2::Arc { center, radius, start, sweep } => {
-                let n = ((sweep.abs() / std::f64::consts::TAU) * 96.0).ceil().max(8.0) as usize;
+                let n = if sweep.is_finite() {
+                    ((sweep.abs() / std::f64::consts::TAU) * 96.0).ceil().clamp(8.0, 4096.0) as usize
+                } else {
+                    8
+                };
                 for i in 0..=n {
                     let a = start + sweep * i as f64 / n as f64;
                     push(&mut out, center.x + radius * a.cos(), center.y + radius * a.sin());
@@ -133,7 +154,8 @@ fn sample_loop(l: &cad_values::Loop2) -> Vec<f32> {
                 }
             }
             Seg2::Bezier { n, p } => {
-                let ctrl = &p[..(*n as usize + 1).min(p.len())];
+                let end = (*n as usize).saturating_add(1).min(p.len());
+                let ctrl = &p[..end];
                 for i in 0..=STEPS {
                     let (x, y) = bezier(ctrl, i as f64 / STEPS as f64);
                     push(&mut out, x, y);
@@ -321,7 +343,11 @@ fn ensure_installed() -> Result<(), CraftError> {
 impl CraftEngine {
     fn wrap(session: Session) -> Result<Arc<Self>, CraftError> {
         ensure_installed()?;
-        Ok(Arc::new(Self { session: Mutex::new(session), revision: AtomicU64::new(1), undo_depth: Default::default() }))
+        Ok(Arc::new(Self {
+            session: Mutex::new(session),
+            revision: AtomicU64::new(1),
+            undo_depth: Default::default(),
+        }))
     }
 
     fn lock(&self) -> Result<MutexGuard<'_, Session>, CraftError> {
@@ -356,17 +382,63 @@ fn push3(out: &mut Vec<f32>, x: f64, y: f64, z: f64) {
     out.push(z as f32);
 }
 
+/// Identity and appearance of one visible body. The evaluation key plus placement is stable
+/// across undo/redo and rebuilds; the allocation address is only a fallback for unkeyed bodies.
+fn body_fingerprint(doc: &Document, body: &solidcraft_engine::doc::ModelBody, shown: f32) -> (u64, [f32; 3], f32) {
+    use std::hash::{Hash, Hasher};
+    let mesh = body.mesh();
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    if let Some(key) = body.geometry_key() {
+        key.hash(&mut h);
+    } else {
+        (Arc::as_ptr(&mesh) as usize).hash(&mut h);
+    }
+    body.support_frame().iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
+    body.name.hash(&mut h);
+    body.body.is_mesh().hash(&mut h);
+    let opacity = (doc.model_body_opacity(body) as f32 * shown).clamp(0.0, 1.0);
+    opacity.to_bits().hash(&mut h);
+    let color = doc.body_color(body).unwrap_or(DEFAULT_BODY_COLOR);
+    for c in color {
+        c.to_bits().hash(&mut h);
+    }
+    mesh.triangles.len().hash(&mut h);
+    (h.finish(), color, opacity)
+}
+
+/// Fingerprint of an ordered set of `(name, body fingerprint)` pairs.
+fn set_fingerprint(pairs: &[(String, u64)]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for (name, fp) in pairs {
+        name.hash(&mut h);
+        fp.hash(&mut h);
+    }
+    h.finish()
+}
+
 /// One body's display buffers. `triangles` counts across a whole call, against [`MAX_TRIANGLES`].
-fn body_mesh(body: &solidcraft_engine::doc::ModelBody, triangles: &mut usize, color: [f32; 3], opacity: f32) -> Result<BodyMesh, CraftError> {
+fn body_mesh(body: &solidcraft_engine::doc::ModelBody, triangles: &mut usize, color: [f32; 3], opacity: f32, fingerprint: u64) -> Result<BodyMesh, CraftError> {
     let mesh = body.mesh();
     *triangles = triangles.saturating_add(mesh.triangles.len());
     if *triangles > MAX_TRIANGLES {
-        return Err(CraftError::TooLarge { message: format!("the design has more than {MAX_TRIANGLES} triangles to draw") });
+        return Err(CraftError::TooLarge {
+            message: format!("the design has more than {MAX_TRIANGLES} triangles to draw"),
+        });
     }
     let mut positions = Vec::with_capacity(mesh.positions.len() * 3);
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
     for p in &mesh.positions {
         push3(&mut positions, p.x, p.y, p.z);
+        let q = [p.x, p.y, p.z];
+        for axis in 0..3 {
+            lo[axis] = lo[axis].min(q[axis]);
+            hi[axis] = hi[axis].max(q[axis]);
+        }
     }
+    let bounds_min = if lo[0].is_finite() { lo.map(|v| v as f32).to_vec() } else { vec![0.0; 3] };
+    let bounds_max = if hi[0].is_finite() { hi.map(|v| v as f32).to_vec() } else { vec![0.0; 3] };
     let mut normals = Vec::with_capacity(mesh.normals.len() * 3);
     for n in &mesh.normals {
         push3(&mut normals, n.x, n.y, n.z);
@@ -404,14 +476,14 @@ fn body_mesh(body: &solidcraft_engine::doc::ModelBody, triangles: &mut usize, co
         color: color.to_vec(),
         opacity,
         is_mesh: body.body.is_mesh(),
+        bounds_min,
+        bounds_max,
+        fingerprint,
     })
 }
 
 /// Visible display meshes after running `commands` on one scratch copy (no document change).
-fn preview_meshes_from(
-    session: &Session,
-    commands: &[(String, Value)],
-) -> Result<Vec<BodyMesh>, CraftError> {
+fn preview_meshes_from(session: &Session, commands: &[(String, Value)]) -> Result<Vec<BodyMesh>, CraftError> {
     let preview = session.preview_visible_world(commands)?;
     let mut triangles = 0usize;
     let mut out = Vec::with_capacity(preview.after.bodies.len());
@@ -423,9 +495,8 @@ fn preview_meshes_from(
         if shown <= 0.0 {
             continue;
         }
-        let color = preview.doc.body_color(body).unwrap_or(DEFAULT_BODY_COLOR);
-        let opacity = (preview.doc.model_body_opacity(body) as f32 * shown).clamp(0.0, 1.0);
-        out.push(body_mesh(body, &mut triangles, color, opacity)?);
+        let (fp, color, opacity) = body_fingerprint(&preview.doc, body, shown);
+        out.push(body_mesh(body, &mut triangles, color, opacity, fp)?);
     }
     Ok(out)
 }
@@ -527,22 +598,23 @@ impl CraftEngine {
             if shown <= 0.0 {
                 continue;
             }
-            let color = session.doc.body_color(body).unwrap_or(DEFAULT_BODY_COLOR);
-            let opacity = (session.doc.model_body_opacity(body) as f32 * shown).clamp(0.0, 1.0);
-            out.push(body_mesh(body, &mut triangles, color, opacity)?);
+            let (fp, color, opacity) = body_fingerprint(&session.doc, body, shown);
+            out.push(body_mesh(body, &mut triangles, color, opacity, fp)?);
         }
         Ok(out)
     }
 
-    /// A cheap fingerprint of the visible bodies as drawn (identity of each cached mesh, its
-    /// colour/opacity and whether it is a mesh body). Equal fingerprints mean `display_meshes`
-    /// would return the same buffers, so the app can skip meshing, the FFI copy and GPU uploads
-    /// after a sketch-only edit. Everything that changes the drawn model changes the fingerprint.
-    pub fn display_fingerprint(&self) -> Result<u64, CraftError> {
-        use std::hash::{Hash, Hasher};
+    /// Only the visible bodies whose fingerprint differs from `known_json` (`{"name": u64}`),
+    /// plus the names to remove, the full order and the set's fingerprint. Unchanged bodies
+    /// never cross Rust → UniFFI → Swift again.
+    pub fn display_meshes_delta(&self, known_json: String) -> Result<MeshDelta, CraftError> {
+        let known: std::collections::HashMap<String, u64> = serde_json::from_str(&known_json).map_err(|e| CraftError::Json { message: e.to_string() })?;
         let session = self.lock()?;
         let world = session.world_state()?;
-        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let mut upserts = Vec::new();
+        let mut order = Vec::new();
+        let mut pairs = Vec::new();
+        let mut triangles = 0usize;
         for body in &world.bodies {
             if !session.body_visible(&body.name) {
                 continue;
@@ -551,17 +623,45 @@ impl CraftEngine {
             if shown <= 0.0 {
                 continue;
             }
-            let mesh = body.mesh();
-            (Arc::as_ptr(&mesh) as usize).hash(&mut h);
-            body.name.hash(&mut h);
-            body.body.is_mesh().hash(&mut h);
-            (session.doc.model_body_opacity(body) as f32 * shown).to_bits().hash(&mut h);
-            for c in session.doc.body_color(body).unwrap_or(DEFAULT_BODY_COLOR) {
-                c.to_bits().hash(&mut h);
+            let (fp, color, opacity) = body_fingerprint(&session.doc, body, shown);
+            pairs.push((body.name.clone(), fp));
+            order.push(body.name.clone());
+            if known.get(&body.name) == Some(&fp) {
+                continue;
             }
-            mesh.triangles.len().hash(&mut h);
+            upserts.push(body_mesh(body, &mut triangles, color, opacity, fp)?);
         }
-        Ok(h.finish())
+        let present: std::collections::HashSet<&str> = order.iter().map(|s| s.as_str()).collect();
+        let mut removed: Vec<String> = known.keys().filter(|k| !present.contains(k.as_str())).cloned().collect();
+        removed.sort();
+        Ok(MeshDelta {
+            upserts,
+            removed,
+            order,
+            fingerprint: set_fingerprint(&pairs),
+        })
+    }
+
+    /// A cheap fingerprint of the visible bodies as drawn (identity of each cached mesh, its
+    /// colour/opacity and whether it is a mesh body). Equal fingerprints mean `display_meshes`
+    /// would return the same buffers, so the app can skip meshing, the FFI copy and GPU uploads
+    /// after a sketch-only edit. Everything that changes the drawn model changes the fingerprint.
+    pub fn display_fingerprint(&self) -> Result<u64, CraftError> {
+        let session = self.lock()?;
+        let world = session.world_state()?;
+        let mut pairs = Vec::new();
+        for body in &world.bodies {
+            if !session.body_visible(&body.name) {
+                continue;
+            }
+            let shown = session.display_opacity(&body.name) as f32;
+            if shown <= 0.0 {
+                continue;
+            }
+            let (fp, _, _) = body_fingerprint(&session.doc, body, shown);
+            pairs.push((body.name.clone(), fp));
+        }
+        Ok(set_fingerprint(&pairs))
     }
 
     /// Every body in the design, shown or hidden, in the model's own order, so the elements list
@@ -569,7 +669,14 @@ impl CraftEngine {
     pub fn body_list(&self) -> Result<Vec<BodyItem>, CraftError> {
         let session = self.lock()?;
         let world = session.world_state()?;
-        Ok(world.bodies.iter().map(|b| BodyItem { name: b.name.clone(), visible: session.body_visible(&b.name) }).collect())
+        Ok(world
+            .bodies
+            .iter()
+            .map(|b| BodyItem {
+                name: b.name.clone(),
+                visible: session.body_visible(&b.name),
+            })
+            .collect())
     }
 
     /// The design's reference images (canvases), visible or not, with where each sits. Canvases
@@ -584,7 +691,9 @@ impl CraftEngine {
             if session.doc.canvas_rolled_back(c) {
                 continue;
             }
-            let Ok(corners) = session.doc.canvas_corners(&vals, c, &state) else { continue };
+            let Ok(corners) = session.doc.canvas_corners(&vals, c, &state) else {
+                continue;
+            };
             let mut h = std::collections::hash_map::DefaultHasher::new();
             c.bytes().hash(&mut h);
             c.orientation.hash(&mut h);
@@ -641,13 +750,17 @@ impl CraftEngine {
     /// uniform circular pattern (several copy moves) previews exactly as it will commit.
     pub fn preview_meshes_batch(&self, commands_json: String) -> Result<Vec<BodyMesh>, CraftError> {
         let value = parse_json(&commands_json)?;
-        let items = value.as_array().ok_or_else(|| CraftError::Json { message: "preview commands must be a JSON array".into() })?;
+        let items = value.as_array().ok_or_else(|| CraftError::Json {
+            message: "preview commands must be a JSON array".into(),
+        })?;
         let mut commands = Vec::with_capacity(items.len());
         for item in items {
             let command = item
                 .get("command")
                 .and_then(Value::as_str)
-                .ok_or_else(|| CraftError::Json { message: "each preview command needs a string `command`".into() })?
+                .ok_or_else(|| CraftError::Json {
+                    message: "each preview command needs a string `command`".into(),
+                })?
                 .to_owned();
             let params = item.get("params").cloned().unwrap_or_else(|| Value::Object(Default::default()));
             commands.push((command, params));
@@ -661,7 +774,9 @@ impl CraftEngine {
     pub fn sketch_profiles(&self, sketch: u64) -> Result<Vec<ProfileOutline>, CraftError> {
         let session = self.lock()?;
         let state = session.model.state();
-        let Some(ss) = state.sketch(sketch) else { return Ok(Vec::new()) };
+        let Some(ss) = state.sketch(sketch) else {
+            return Ok(Vec::new());
+        };
         Ok(ss
             .profiles
             .iter()
@@ -678,7 +793,9 @@ impl CraftEngine {
     pub fn sketch_curves(&self, sketch: u64) -> Result<Vec<SketchCurveLine>, CraftError> {
         let session = self.lock()?;
         let state = session.model.state();
-        let Some(ss) = state.sketch(sketch) else { return Ok(Vec::new()) };
+        let Some(ss) = state.sketch(sketch) else {
+            return Ok(Vec::new());
+        };
         let sk = &ss.sketch;
         Ok(sk
             .curves
@@ -691,7 +808,11 @@ impl CraftEngine {
                     points.push(p.x as f32);
                     points.push(p.y as f32);
                 }
-                SketchCurveLine { id: c.id.clone(), construction: c.construction, points }
+                SketchCurveLine {
+                    id: c.id.clone(),
+                    construction: c.construction,
+                    points,
+                }
             })
             .collect())
     }
@@ -701,7 +822,9 @@ impl CraftEngine {
     pub fn sketch_wires(&self, sketch: u64) -> Result<Vec<Vec<f32>>, CraftError> {
         let session = self.lock()?;
         let state = session.model.state();
-        let Some(ss) = state.sketch(sketch) else { return Ok(Vec::new()) };
+        let Some(ss) = state.sketch(sketch) else {
+            return Ok(Vec::new());
+        };
         Ok(ss
             .sketch
             .wires
@@ -724,7 +847,12 @@ impl CraftEngine {
             .doc
             .features
             .iter()
-            .map(|f| TimelineItem { id: f.id, name: f.name.clone(), kind: f.kind.type_name().to_owned(), suppressed: f.suppressed })
+            .map(|f| TimelineItem {
+                id: f.id,
+                name: f.name.clone(),
+                kind: f.kind.type_name().to_owned(),
+                suppressed: f.suppressed,
+            })
             .collect())
     }
 
@@ -776,15 +904,39 @@ impl CraftEngine {
         let mut out = Vec::new();
         for (id, name, plane) in solidcraft_engine::view::construction_planes(&session) {
             let visible = session.construction_visible(&name);
-            out.push(ConstructionItem { id, name, kind: "plane".into(), origin: v(plane.origin), dir_x: v(plane.x), dir_y: v(plane.y), visible });
+            out.push(ConstructionItem {
+                id,
+                name,
+                kind: "plane".into(),
+                origin: v(plane.origin),
+                dir_x: v(plane.x),
+                dir_y: v(plane.y),
+                visible,
+            });
         }
         for (id, name, origin, dir) in solidcraft_engine::view::construction_axes(&session) {
             let visible = session.construction_visible(&name);
-            out.push(ConstructionItem { id, name, kind: "axis".into(), origin: v(origin), dir_x: v(dir), dir_y: Vec::new(), visible });
+            out.push(ConstructionItem {
+                id,
+                name,
+                kind: "axis".into(),
+                origin: v(origin),
+                dir_x: v(dir),
+                dir_y: Vec::new(),
+                visible,
+            });
         }
         for (id, name, at) in solidcraft_engine::view::construction_points(&session) {
             let visible = session.construction_visible(&name);
-            out.push(ConstructionItem { id, name, kind: "point".into(), origin: v(at), dir_x: Vec::new(), dir_y: Vec::new(), visible });
+            out.push(ConstructionItem {
+                id,
+                name,
+                kind: "point".into(),
+                origin: v(at),
+                dir_x: Vec::new(),
+                dir_y: Vec::new(),
+                visible,
+            });
         }
         Ok(out)
     }
@@ -807,7 +959,15 @@ impl CraftEngine {
                     solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => ("axis", v(*origin), v(*dir), Vec::new()),
                     solidcraft_engine::doc::construct::ConstructGeom::Point(p) => ("point", v(*p), Vec::new(), Vec::new()),
                 };
-                ConstructionItem { id: c.feature, name: c.name.clone(), kind: kind.into(), origin, dir_x, dir_y, visible: true }
+                ConstructionItem {
+                    id: c.feature,
+                    name: c.name.clone(),
+                    kind: kind.into(),
+                    origin,
+                    dir_x,
+                    dir_y,
+                    visible: true,
+                }
             })
             .collect())
     }

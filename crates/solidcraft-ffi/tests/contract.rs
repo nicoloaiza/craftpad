@@ -104,10 +104,14 @@ fn coincident_takes_two_lines_and_two_rounds() {
     run(&e, "sketch.circle.center", json!({"center": [40, 0], "diameter": 4}));
     let inspect = run(&e, "sketch.inspect", json!({}));
     let curves: Vec<&str> = inspect["curves"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
-    let lines: Vec<&str> = inspect["curves"].as_array().unwrap().iter()
-        .filter(|c| c["type"] == "line").filter_map(|c| c["id"].as_str()).collect();
-    let rounds: Vec<&str> = inspect["curves"].as_array().unwrap().iter()
-        .filter(|c| c["type"] == "circle" || c["type"] == "arc").filter_map(|c| c["id"].as_str()).collect();
+    let lines: Vec<&str> = inspect["curves"].as_array().unwrap().iter().filter(|c| c["type"] == "line").filter_map(|c| c["id"].as_str()).collect();
+    let rounds: Vec<&str> = inspect["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["type"] == "circle" || c["type"] == "arc")
+        .filter_map(|c| c["id"].as_str())
+        .collect();
     assert!(curves.len() >= 4, "{curves:?}");
     // The engine turns two coincident lines into Collinear; two rounds into concentric + equal.
     run(&e, "sketch.constraint.coincident", json!({"a": lines[0], "b": lines[1]}));
@@ -179,6 +183,59 @@ fn display_fingerprint_skips_unchanged_bodies() {
     run(&e, "sketch.finish", json!({}));
     assert_ne!(e.display_fingerprint().unwrap(), with_body, "a sketch edit that rebuilds the body changes it");
     let _ = body;
+}
+
+#[test]
+fn display_fingerprint_tracks_geometry_placement_and_undo() {
+    let e = CraftEngine::new_design(String::new()).unwrap();
+    run(&e, "sketch.create", json!({"plane": "XY"}));
+    run(&e, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true}));
+    let sketch = run(&e, "sketch.finish", json!({}))["sketch"].as_u64().unwrap();
+    run(&e, "solid.extrude", json!({"sketch": sketch, "distance": 10}));
+    let body = e.display_meshes().unwrap()[0].name.clone();
+    let original = e.display_fingerprint().unwrap();
+
+    // The same geometry in another place must not be mistaken for unchanged.
+    run(&e, "solid.move", json!({"bodies": [body.clone()], "translate": [0, 0, 5]}));
+    assert_ne!(e.display_fingerprint().unwrap(), original, "moving a body changes the fingerprint");
+
+    // Undo returns to the same evaluated geometry, so the fingerprint is stable again.
+    e.undo().unwrap();
+    assert_eq!(e.display_fingerprint().unwrap(), original, "undo restores the geometry key");
+
+    // A colour change is visible too, with identical triangles.
+    run(&e, "appearance.assign", json!({"bodies": [body], "color": [0.9, 0.2, 0.2]}));
+    assert_ne!(e.display_fingerprint().unwrap(), original, "colour changes the fingerprint");
+}
+
+#[test]
+fn display_meshes_delta_returns_only_what_changed() {
+    let e = CraftEngine::new_design(String::new()).unwrap();
+    run(&e, "sketch.create", json!({"plane": "XY"}));
+    run(&e, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 10], [0, 10]], "closed": true}));
+    let sketch = run(&e, "sketch.finish", json!({}))["sketch"].as_u64().unwrap();
+    run(&e, "solid.extrude", json!({"sketch": sketch, "distance": 10}));
+    let body = e.display_meshes().unwrap()[0].name.clone();
+    let start: std::collections::HashMap<String, u64> = e.display_meshes().unwrap().into_iter().map(|m| (m.name.clone(), m.fingerprint)).collect();
+    let known = serde_json::to_string(&start).unwrap();
+
+    let same = e.display_meshes_delta(known.clone()).unwrap();
+    assert!(same.upserts.is_empty() && same.removed.is_empty(), "nothing changed");
+    assert_eq!(same.order, vec![body.clone()]);
+
+    run(&e, "solid.move", json!({"bodies": [body.clone()], "translate": [0, 0, 5]}));
+    let moved = e.display_meshes_delta(known).unwrap();
+    assert_eq!(moved.upserts.len(), 1, "only the moved body crosses the bridge");
+    assert_eq!(moved.upserts[0].name, body);
+    let b = &moved.upserts[0];
+    assert!(b.bounds_min.len() == 3 && b.bounds_max.len() == 3 && b.bounds_max[2] > b.bounds_min[2]);
+
+    run(&e, "solid.remove", json!({"bodies": [body]}));
+    let known2 = serde_json::to_string(&std::collections::HashMap::<String, u64>::from([(b.name.clone(), b.fingerprint)])).unwrap();
+    let deleted = e.display_meshes_delta(known2).unwrap();
+    assert!(deleted.upserts.is_empty());
+    assert_eq!(deleted.removed, vec![b.name.clone()]);
+    assert!(deleted.order.is_empty());
 }
 
 #[test]
@@ -314,16 +371,26 @@ fn primitives_place_size_and_join() {
     assert_eq!(r["created_bodies"], json!(["Body1"]));
     assert_eq!(e.undo_depth(), 1);
     // On the box's top, along its normal, joined into it.
-    let r = run(&e, "solid.cylinder", json!({"radius": 3, "height": 8, "base": [0, 0, 5], "axis": [0, 0, 1], "operation": "join", "targets": ["Body1"]}));
+    let r = run(
+        &e,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 8, "base": [0, 0, 5], "axis": [0, 0, 1], "operation": "join", "targets": ["Body1"]}),
+    );
     assert_eq!(r["changed_bodies"], json!(["Body1"]));
-    let r = run(&e, "solid.cone", json!({"radius": 4, "top_radius": 1, "height": 6, "base": [30, 0, 0], "axis": [1, 0, 0], "operation": "new"}));
+    let r = run(
+        &e,
+        "solid.cone",
+        json!({"radius": 4, "top_radius": 1, "height": 6, "base": [30, 0, 0], "axis": [1, 0, 0], "operation": "new"}),
+    );
     assert_eq!(r["created_bodies"].as_array().unwrap().len(), 1);
     run(&e, "solid.sphere", json!({"radius": 4, "center": [0, 30, 4], "operation": "new"}));
     run(&e, "solid.torus", json!({"major": 6, "minor": 2, "center": [0, -30, 2], "operation": "new"}));
     assert_eq!(e.display_meshes().unwrap().len(), 4);
     assert_eq!(e.undo_depth(), 5);
     // The previews the tool panel draws come back without changing anything.
-    let meshes = e.preview_meshes("solid.box".into(), json!({"length": 4, "width": 4, "height": 4, "center": [50, 0, 2], "operation": "new"}).to_string()).unwrap();
+    let meshes = e
+        .preview_meshes("solid.box".into(), json!({"length": 4, "width": 4, "height": 4, "center": [50, 0, 2], "operation": "new"}).to_string())
+        .unwrap();
     assert_eq!(meshes.len(), 5);
     assert_eq!(e.undo_depth(), 5);
 }
@@ -336,7 +403,9 @@ fn construction_geometry_from_refs() {
     let e = CraftEngine::new_design(String::new()).unwrap();
     run(&e, "solid.box", json!({"length": 20, "width": 10, "height": 5, "operation": "new"}));
     // Offset from the top face.
-    let preview = e.preview_construction("construct.plane".into(), json!({"refs": [{"face": [10, 5, 5]}], "with": {"offset": 3}}).to_string()).unwrap();
+    let preview = e
+        .preview_construction("construct.plane".into(), json!({"refs": [{"face": [10, 5, 5]}], "with": {"offset": 3}}).to_string())
+        .unwrap();
     assert_eq!(preview.len(), 1);
     assert_eq!(preview[0].kind, "plane");
     assert!((preview[0].origin[2] - 8.0).abs() < 1e-4, "{:?}", preview[0].origin);
@@ -345,10 +414,19 @@ fn construction_geometry_from_refs() {
     assert_eq!(r["method"], "construct.plane.offset");
     // An origin plane, offset; two opposite faces: the plane between them.
     assert_eq!(run(&e, "construct.plane", json!({"refs": ["XY"], "with": {"offset": 7}}))["method"], "construct.plane.offset");
-    assert_eq!(run(&e, "construct.plane", json!({"refs": [{"face": [0, 5, 2.5]}, {"face": [20, 5, 2.5]}]}))["method"], "construct.plane.midplane");
+    assert_eq!(
+        run(&e, "construct.plane", json!({"refs": [{"face": [0, 5, 2.5]}, {"face": [20, 5, 2.5]}]}))["method"],
+        "construct.plane.midplane"
+    );
     // At an angle about an edge.
-    assert_eq!(run(&e, "construct.plane", json!({"refs": [{"edge": [10, 0, 5]}], "with": {"angle": "30deg"}}))["method"], "construct.plane.at_angle");
-    assert_eq!(run(&e, "construct.plane", json!({"refs": ["XY", {"edge": [10, 0, 5]}], "with": {"angle": "30deg"}}))["method"], "construct.plane.at_angle");
+    assert_eq!(
+        run(&e, "construct.plane", json!({"refs": [{"edge": [10, 0, 5]}], "with": {"angle": "30deg"}}))["method"],
+        "construct.plane.at_angle"
+    );
+    assert_eq!(
+        run(&e, "construct.plane", json!({"refs": ["XY", {"edge": [10, 0, 5]}], "with": {"angle": "30deg"}}))["method"],
+        "construct.plane.at_angle"
+    );
     // An axis along an edge, one through two corners; points on an edge and at a corner.
     run(&e, "construct.axis", json!({"refs": [{"edge": [10, 0, 0]}]}));
     run(&e, "construct.axis", json!({"refs": [{"vertex": [0, 0, 0]}, {"vertex": [20, 10, 5]}]}));
@@ -360,8 +438,10 @@ fn construction_geometry_from_refs() {
     assert_eq!(kinds.iter().filter(|k| **k == "axis").count(), 2);
     assert_eq!(kinds.iter().filter(|k| **k == "point").count(), 2);
     let along = items.iter().find(|i| i.kind == "axis").unwrap();
-    assert!((along.dir_x[0].abs() - 1.0).abs() < 1e-4 && along.origin[1].abs() < 1e-4 && along.origin[2].abs() < 1e-4,
-            "the axis runs along the edge: {along:?}");
+    assert!(
+        (along.dir_x[0].abs() - 1.0).abs() < 1e-4 && along.origin[1].abs() < 1e-4 && along.origin[2].abs() < 1e-4,
+        "the axis runs along the edge: {along:?}"
+    );
     let quarter = items.iter().find(|i| i.kind == "point").unwrap();
     assert!((quarter.origin[0] - 5.0).abs() < 1e-3 || (quarter.origin[0] - 15.0).abs() < 1e-3, "{quarter:?}");
     // A sketch goes on a construction plane by its name; hiding one is reported.
@@ -384,8 +464,12 @@ fn sweep_takes_regions_or_faces_along_curves_or_edges() {
     run(&e, "sketch.create", json!({"plane": "XY"}));
     run(&e, "sketch.line", json!({"points": [[0, 0], [0, 30], [15, 45]]}));
     let path = run(&e, "sketch.finish", json!({}))["sketch"].as_u64().unwrap();
-    let curves: Vec<String> = run(&e, "sketch.inspect", json!({"sketch": path}))["curves"].as_array().unwrap()
-        .iter().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+    let curves: Vec<String> = run(&e, "sketch.inspect", json!({"sketch": path}))["curves"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_str().unwrap().to_string())
+        .collect();
     assert_eq!(curves.len(), 2);
     let entries: Vec<Value> = curves.iter().map(|c| json!({"sketch": path, "curve": c})).collect();
     let params = json!({"sketch": profile, "profiles": [0], "path_sketch": path, "path": entries,
@@ -398,17 +482,25 @@ fn sweep_takes_regions_or_faces_along_curves_or_edges() {
     assert_eq!(e.undo_depth() - d0, 1, "one undo step");
     // A box's top face swept up a construction-free edge path: its own vertical edge.
     let body = run(&e, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "operation": "new"}))["created_bodies"][0]
-        .as_str().unwrap().to_string();
+        .as_str()
+        .unwrap()
+        .to_string();
     run(&e, "sketch.create", json!({"plane": "XZ"}));
     run(&e, "sketch.line", json!({"points": [[45, 10], [45, 25]]}));
     let up = run(&e, "sketch.finish", json!({}))["sketch"].as_u64().unwrap();
     let up_curve = run(&e, "sketch.inspect", json!({"sketch": up}))["curves"][0]["id"].as_str().unwrap().to_string();
-    let r = run(&e, "solid.sweep", json!({"face": [45, 5, 10], "face_body": body, "path_sketch": up, "path": [{"sketch": up, "curve": up_curve}],
-                                         "operation": "join", "targets": [body]}));
+    let r = run(
+        &e,
+        "solid.sweep",
+        json!({"face": [45, 5, 10], "face_body": body, "path_sketch": up, "path": [{"sketch": up, "curve": up_curve}],
+                                         "operation": "join", "targets": [body]}),
+    );
     assert_eq!(r["changed_bodies"], json!([body]), "{r}");
     // Along a chain of a body's edges.
     let pipe = run(&e, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [0, 60, 0], "operation": "new"}))["created_bodies"][0]
-        .as_str().unwrap().to_string();
+        .as_str()
+        .unwrap()
+        .to_string();
     run(&e, "sketch.create", json!({"plane": "XZ", "offset": -60}));
     run(&e, "sketch.circle.center", json!({"center": [0, 0], "diameter": 2}));
     let ring = run(&e, "sketch.finish", json!({}))["sketch"].as_u64().unwrap();
@@ -434,12 +526,18 @@ fn loft_takes_regions_and_faces_in_order() {
     assert_eq!(e.undo_depth() - d0, 1);
     // From a box's top face to a circle above it, joined.
     let body = run(&e, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, -5, 0], "operation": "new"}))["created_bodies"][0]
-        .as_str().unwrap().to_string();
+        .as_str()
+        .unwrap()
+        .to_string();
     run(&e, "sketch.create", json!({"plane": "XY", "offset": 25}));
     run(&e, "sketch.circle.center", json!({"center": [45, 0], "diameter": 4}));
     let c = run(&e, "sketch.finish", json!({}))["sketch"].as_u64().unwrap();
-    let r = run(&e, "solid.loft", json!({"sections": [{"face": [45, 0, 10], "body": body}, {"sketch": c, "profiles": [0]}],
-                                       "operation": "join", "targets": [body]}));
+    let r = run(
+        &e,
+        "solid.loft",
+        json!({"sections": [{"face": [45, 0, 10], "body": body}, {"sketch": c, "profiles": [0]}],
+                                       "operation": "join", "targets": [body]}),
+    );
     assert_eq!(r["changed_bodies"], json!([body]), "{r}");
 }
 
@@ -479,7 +577,9 @@ fn split_replace_and_edge_offset() {
     run(&e, "edit.undo", json!({}));
     // By a face of another body, and by a sketch line.
     let other = run(&e, "solid.box", json!({"length": 4, "width": 20, "height": 20, "corner": [3, -5, -5], "operation": "new"}))["created_bodies"][0]
-        .as_str().unwrap().to_string();
+        .as_str()
+        .unwrap()
+        .to_string();
     run(&e, "solid.split_body", json!({"body": body, "tool": {"body": other, "point": [3, 5, 5]}}));
     run(&e, "edit.undo", json!({}));
     run(&e, "sketch.create", json!({"plane": "XY", "offset": 10}));
@@ -489,17 +589,29 @@ fn split_replace_and_edge_offset() {
     run(&e, "solid.split_body", json!({"body": body, "sketch": cut, "curves": [line]}));
     run(&e, "edit.undo", json!({}));
     // Faces split by a plane and by a sketch, on their body.
-    let r = run(&e, "solid.split_face", json!({"faces": [[5, 5, 10]], "body": body, "plane": {"origin": [5, 5, 5], "normal": [1, 0, 0]}}));
+    let r = run(
+        &e,
+        "solid.split_face",
+        json!({"faces": [[5, 5, 10]], "body": body, "plane": {"origin": [5, 5, 5], "normal": [1, 0, 0]}}),
+    );
     assert!(r.is_object(), "{r}");
     run(&e, "solid.split_face", json!({"faces": [[2, 2, 10]], "body": body, "sketch": cut}));
     // A side face replaced by an offset plane, and the bottom by another body's bottom face.
-    let r = run(&e, "solid.replace_face", json!({"faces": [[10, 5, 5]], "body": body, "target": {"origin": [14, 0, 0], "normal": [1, 0, 0]}}));
+    let r = run(
+        &e,
+        "solid.replace_face",
+        json!({"faces": [[10, 5, 5]], "body": body, "target": {"origin": [14, 0, 0], "normal": [1, 0, 0]}}),
+    );
     assert_eq!(r["changed_bodies"], json!([body]), "{r}");
     run(&e, "solid.replace_face", json!({"faces": [[5, 5, 0]], "body": body, "target_face": [5, 0, -5]}));
     // An edge's offset on its face: in a sketch of its own.
     let d1 = e.undo_depth();
     run(&e, "sketch.create", json!({"plane": "XY"}));
-    let r = run(&e, "surface.offset_curve", json!({"face": [5, 5, -5], "body": body, "from": {"edge": [5, 0, -5], "body": body}, "distance": 2}));
+    let r = run(
+        &e,
+        "surface.offset_curve",
+        json!({"face": [5, 5, -5], "body": body, "from": {"edge": [5, 0, -5], "body": body}, "distance": 2}),
+    );
     assert!(r.is_object(), "{r}");
     let made = run(&e, "sketch.finish", json!({}))["sketch"].as_u64().unwrap();
     assert!(e.undo_depth() > d1);
@@ -515,7 +627,9 @@ fn align_draft_hole_and_thread() {
     let e = CraftEngine::new_design(String::new()).unwrap();
     let body = cube(&e);
     let other = run(&e, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [30, 0, 0], "operation": "new"}))["created_bodies"][0]
-        .as_str().unwrap().to_string();
+        .as_str()
+        .unwrap()
+        .to_string();
     // Alinear: the other box's left face onto the cube's right face.
     let params = json!({"bodies": [other], "from_face": [30, 5, 5], "to_face": [10, 5, 5]});
     assert!(!e.preview_meshes("solid.align".into(), params.to_string()).unwrap().is_empty());
@@ -530,7 +644,11 @@ fn align_draft_hole_and_thread() {
     let r = run(&e, "solid.draft", json!({"faces": [[0, 5, 5], [10, 5, 5]], "body": body, "angle": "5deg", "neutral": "XY"}));
     assert_eq!(r["changed_bodies"], json!([body]), "{r}");
     run(&e, "edit.undo", json!({}));
-    run(&e, "solid.draft", json!({"faces": [[5, 0, 5]], "body": body, "angle": "3deg", "neutral": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}));
+    run(
+        &e,
+        "solid.draft",
+        json!({"faces": [[5, 0, 5]], "body": body, "angle": "3deg", "neutral": {"origin": [0, 0, 10], "normal": [0, 0, 1]}}),
+    );
     // Agujero: plain through, blind, and tapped M4.
     let r = run(&e, "solid.hole", json!({"position": [5, 5, 10], "diameter": 3, "targets": [body]}));
     assert!(r.is_object(), "{r}");
@@ -540,7 +658,9 @@ fn align_draft_hole_and_thread() {
     run(&e, "solid.hole", json!({"position": [5, 5, 10], "thread": "M4", "depth": 6, "targets": [body]}));
     // Rosca: a cylinder, its round face, sized automatically and modelled.
     let cyl = run(&e, "solid.cylinder", json!({"radius": 4, "height": 12, "base": [60, 0, 0], "operation": "new"}))["created_bodies"][0]
-        .as_str().unwrap().to_string();
+        .as_str()
+        .unwrap()
+        .to_string();
     let r = run(&e, "solid.thread", json!({"faces": [{"body": cyl, "point": [64, 0, 6]}], "modeled": true}));
     assert!(r.is_object(), "{r}");
     let r = run(&e, "model.threads", json!({}));
@@ -574,11 +694,17 @@ fn align_rests_a_face_centred_on_another() {
     let e = CraftEngine::new_design(String::new()).unwrap();
     let _cube = cube(&e);
     let cyl = run(&e, "solid.cylinder", json!({"radius": 2, "height": 4, "base": [40, 20, 0], "operation": "new"}))["created_bodies"][0]
-        .as_str().unwrap().to_string();
+        .as_str()
+        .unwrap()
+        .to_string();
     let d0 = e.undo_depth();
-    let r = run(&e, "solid.align", json!({"bodies": [cyl],
+    let r = run(
+        &e,
+        "solid.align",
+        json!({"bodies": [cyl],
         "from": {"snap": "face_center", "at": [41, 20, 0]},
-        "to": {"snap": "face_center", "at": [3, 7, 10]}}));
+        "to": {"snap": "face_center", "at": [3, 7, 10]}}),
+    );
     assert!(r.is_object(), "{r}");
     assert_eq!(e.undo_depth() - d0, 1);
     let c = run(&e, "inspect.center_of_mass", json!({"bodies": [cyl]}));
@@ -599,7 +725,11 @@ fn gizmo_moves_turns_and_copies() {
     assert_eq!(e.undo_depth() - d0, 1);
     let c = run(&e, "inspect.center_of_mass", json!({"bodies": [body]}));
     assert!((c["center"][0].as_f64().unwrap() - 30.0).abs() < 1e-6, "{c}");
-    run(&e, "solid.move", json!({"bodies": [body], "translate": [0, 0, 0], "angle": "90 deg", "axis": [0, 0, 1], "origin": [30, 5, 5]}));
+    run(
+        &e,
+        "solid.move",
+        json!({"bodies": [body], "translate": [0, 0, 0], "angle": "90 deg", "axis": [0, 0, 1], "origin": [30, 5, 5]}),
+    );
     let r = run(&e, "solid.move", json!({"bodies": [body], "translate": [0, 20, 0], "copy": true}));
     println!("COPY {r}");
     let copy = r["created_bodies"][0].as_str().expect("copy named").to_string();
@@ -640,7 +770,11 @@ fn gizmo_copies_a_whole_sketch() {
     let w = e.sketch_wires(id).unwrap();
     let ys: Vec<f32> = w.iter().flat_map(|l| l.chunks(3).map(|c| c[1])).collect();
     assert!(ys.iter().all(|y| *y >= 19.9), "{ys:?}");
-    let r = run(&e, "sketch.redefine", json!({"sketch": id, "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [-1, 0, 0]}, "flip": false}));
+    let r = run(
+        &e,
+        "sketch.redefine",
+        json!({"sketch": id, "plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [-1, 0, 0]}, "flip": false}),
+    );
     assert_eq!(r["sketch"].as_u64(), Some(id));
 }
 
@@ -665,7 +799,10 @@ fn sketch_text_takes_a_font_file() {
             let r = e.execute("sketch.text".into(), json!({"text": "Ag", "at": [0, 20], "height": 5, "font": family}).to_string());
             assert!(r.is_ok(), "{family}: {r:?}");
             for (b, i) in [(true, false), (false, true)] {
-                let r = e.execute("sketch.text".into(), json!({"text": "Ag", "at": [0, 40], "height": 5, "font": family, "bold": b, "italic": i}).to_string());
+                let r = e.execute(
+                    "sketch.text".into(),
+                    json!({"text": "Ag", "at": [0, 40], "height": 5, "font": family, "bold": b, "italic": i}).to_string(),
+                );
                 println!("{family} bold={b} italic={i}: {}", if r.is_ok() { "ok".into() } else { format!("{:?}", r.err()) });
             }
         }
@@ -827,8 +964,12 @@ fn measure_items_bodies_and_pairs() {
     assert_eq!(row["center_of_mass"], json!([5.0, 10.0, 15.0]));
     assert_eq!(row["bbox"]["max"], json!([10.0, 20.0, 30.0]));
     // Two faces at right angles, touching: no distance, 90°.
-    let pair = run(&e, "inspect.measure", json!({"items": [
-        {"type": "face", "body": b, "point": [5, 10, 30]}, {"type": "face", "body": b, "point": [10, 10, 15]}]}));
+    let pair = run(
+        &e,
+        "inspect.measure",
+        json!({"items": [
+        {"type": "face", "body": b, "point": [5, 10, 30]}, {"type": "face", "body": b, "point": [10, 10, 15]}]}),
+    );
     assert_eq!(pair["angle_deg"], 90.0, "{pair}");
     assert!(pair["distance_mm"].as_f64().unwrap().abs() < 1e-9);
     assert!(pair["from"].is_array() && pair["to"].is_array() && pair["delta"].is_array());
@@ -840,8 +981,12 @@ fn measure_items_bodies_and_pairs() {
     let side = run(&e, "inspect.measure", json!({"items": [{"type": "face", "body": c, "point": [5, 0, 5]}]}));
     assert_eq!(side["items"][0]["round"], "cylinder", "{side}");
     assert!((side["items"][0]["radius"].as_f64().unwrap() - 5.0).abs() < 1e-6);
-    let circles = run(&e, "inspect.measure", json!({"items": [
-        {"type": "edge", "body": c, "point": [5, 0, 10]}, {"type": "edge", "body": c, "point": [5, 0, 0]}]}));
+    let circles = run(
+        &e,
+        "inspect.measure",
+        json!({"items": [
+        {"type": "edge", "body": c, "point": [5, 0, 10]}, {"type": "edge", "body": c, "point": [5, 0, 0]}]}),
+    );
     assert!((circles["center_distance"].as_f64().unwrap() - 10.0).abs() < 1e-6, "{circles}");
     assert!((circles["distance_mm"].as_f64().unwrap() - 10.0).abs() < 1e-6);
     assert!(circles["center_from"].is_array() && circles["center_to"].is_array());
@@ -881,16 +1026,23 @@ fn drawing_views_dimensions_paper_export_and_file() {
     assert_eq!(line["view"], front["id"], "{line}");
     assert_eq!(line["source"]["kind"], "edge");
     let edge = json!({"body": line["body"], "index": line["source"]["edge"]});
-    assert!(e.execute("drawing.dimension.add".into(), json!({"view": front["id"], "kind": {"radial": {"edge": edge}}}).to_string()).is_err(),
-            "a straight edge has no radius: the app falls back to its length");
+    assert!(
+        e.execute("drawing.dimension.add".into(), json!({"view": front["id"], "kind": {"radial": {"edge": edge}}}).to_string())
+            .is_err(),
+        "a straight edge has no radius: the app falls back to its length"
+    );
     let dim = run(&e, "drawing.dimension.add", json!({"view": front["id"], "kind": {"length": {"edge": edge}}}));
     assert_eq!(dim["status"], "ok", "{dim}");
     assert!((dim["value"].as_f64().unwrap() - 10.0).abs() < 1e-6, "the box is 10 high: {dim}");
     let dimension = dim["dimension"].clone();
 
     // Letter, landscape, and the title block typed over.
-    run(&e, "drawing.sheet.set", json!({"sheet": sheet, "size": {"custom": {"sides_mm": [279.4, 215.9]}}, "orientation": "landscape",
-                                        "title_block_overrides": {"title": "Soporte", "created_by": "N. L."}}));
+    run(
+        &e,
+        "drawing.sheet.set",
+        json!({"sheet": sheet, "size": {"custom": {"sides_mm": [279.4, 215.9]}}, "orientation": "landscape",
+                                        "title_block_overrides": {"title": "Soporte", "created_by": "N. L."}}),
+    );
     let ins = run(&e, "drawing.inspect", json!({}));
     assert_eq!(ins["sheets"][0]["size_mm"], json!([279.4, 215.9]), "{}", ins["sheets"][0]);
     let cells = ins["sheets"][0]["title_block_cells"].as_array().unwrap();

@@ -106,7 +106,10 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
     func attach(to view: CADCanvasView) {
         self.view = view
         view.input = self
-        guard let made = ViewportRenderer(view: view) else { return }
+        guard let made = ViewportRenderer(view: view) else {
+            CraftLog.render.error("No se pudo crear el renderer Metal (shaders o dispositivo)")
+            return
+        }
         renderer = made
         made.onFirstBounds = { [weak self] lo, hi in
             guard let self, !self.framed else { return }
@@ -134,8 +137,8 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
             renderer.setMeshes(store.meshes)
         }
         if let view = store.viewRequest {
-            renderer.camera.set(view)
-            if view == .iso, let bounds = renderer.bounds { renderer.camera.fit(min: bounds.0, max: bounds.1) }
+            if view != .fit { renderer.camera.set(view) }
+            if (view == .iso || view == .fit), let bounds = renderer.bounds { renderer.camera.fit(min: bounds.0, max: bounds.1) }
             DispatchQueue.main.async { [store] in store.viewRequest = nil }
         }
         if store.pendingOrbit != .zero {
@@ -922,68 +925,7 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
         }
     }
 
-    /// While a circular pattern waits for its centre, the next tap picks it there instead of
-    /// changing the selection. Returns true when the tap was used for that.
-    private func pickPatternCenter(at point: CGPoint, pencil: Bool) -> Bool {
-        guard store.patternCenterPicking else { return false }
-        guard let renderer, let tool = store.activeTool else {
-            store.patternCenterPicking = false
-            return false
-        }
-        if tool.kind == .sketchPatternCircular {
-            guard let plane = store.sketch?.plane,
-                  let hit = plane.intersect(renderer.camera.ray(at: point, in: size)) else { return true }
-            let local = plane.local(hit)
-            var best: (CGFloat, SIMD2<Double>)?
-            if let info = store.constraintInfo {
-                var candidates = Array(info.points.values)
-                for g in info.geometry {
-                    if let c = g.centerAt { candidates.append(c) }
-                    if let s = g.startAt { candidates.append(s) }
-                    if let e = g.endAt { candidates.append(e) }
-                }
-                let reach: CGFloat = pencil ? 12 : 22
-                for q in candidates {
-                    guard let sp = renderer.camera.project(plane.world(q), in: size) else { continue }
-                    let d = hypot(sp.x - point.x, sp.y - point.y)
-                    if d <= reach, d < (best?.0 ?? .infinity) { best = (d, q) }
-                }
-            }
-            let chosen = best?.1 ?? local
-            store.activeTool?.patternCenter = SIMD3<Double>(chosen.x, chosen.y, 0)
-            store.patternCenterPicking = false
-            store.message = "Centro de giro elegido."
-            redraw()
-            return true
-        }
-        if tool.kind == .patternCircular {
-            let radius: CGFloat = pencil ? 12 : 20
-            let hit = ViewportPicker.pick(at: point, in: size, camera: renderer.camera,
-                                          meshes: store.meshes, edgeRadius: radius)
-            switch hit {
-            case .face(let body, _, let p, _):
-                store.activeTool?.patternCenterRef = PatternCenterRef(kind: .face, body: body,
-                                                                      point: [p.x, p.y, p.z])
-                store.patternCenterPicking = false
-                store.message = "Centro de giro elegido en una cara de «\(body)»."
-                return true
-            case .edge(let body, let p):
-                store.activeTool?.patternCenterRef = PatternCenterRef(kind: .edge, body: body,
-                                                                      point: [p.x, p.y, p.z])
-                store.patternCenterPicking = false
-                store.message = "Centro de giro elegido en una arista de «\(body)»."
-                return true
-            default:
-                store.message = "Toca una arista recta o circular, o una cara cilíndrica/redonda, para elegir el centro de giro."
-                return true
-            }
-        }
-        store.patternCenterPicking = false
-        return false
-    }
-
     private func pick(at point: CGPoint, pencil: Bool) {
-        if pickPatternCenter(at: point, pencil: pencil) { return }
         guard let renderer, store.sketch == nil else { return }
         if store.measuring {
             measurePick(at: point, pencil: pencil, camera: renderer.camera)
@@ -1441,7 +1383,6 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
 
     /// Select: toggles the curve. Trim, extend, split: acts on it where it was tapped.
     private func tapCurve(at point: CGPoint, pencil: Bool) {
-        if pickPatternCenter(at: point, pencil: pencil) { return }
         // Fillet and chamfer: a tap on a corner picks it (or lets it go); elsewhere, with
         // corners picked, it applies them, as Aplicar does.
         if store.tool.picksCorners {
@@ -1771,7 +1712,7 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
     /// patterns, or in the screen plane through the point for solid patterns.
     private func dragPatternCenter(from startPoint: CGPoint, to point: CGPoint, start: SIMD3<Double>) {
         guard let renderer, let kind = store.activeTool?.kind else { return }
-        if kind == .sketchPatternCircular, let plane = store.sketch?.plane ?? store.sketchLayers.first(where: { $0.id == store.sketch?.id })?.plane,
+        if kind == .sketchPatternCircular, let plane = store.patternCenterSketchPlane,
            let hit = plane.intersect(renderer.camera.ray(at: point, in: size)) {
             let local = plane.local(hit)
             store.activeTool?.patternCenter = SIMD3<Double>(local.x, local.y, 0)

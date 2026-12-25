@@ -8,6 +8,30 @@ extension UTType {
     static let solidCraftDesign = UTType(exportedAs: "io.solidcraft.design")
 }
 
+/// Keeps one editor per design across all windows, so two open windows cannot overwrite the
+/// same `.sc` file with competing autosaves.
+final class OpenDocumentRegistry {
+    static let shared = OpenDocumentRegistry()
+    private let lock = NSLock()
+    private var paths: Set<String> = []
+
+    func claim(_ url: URL) -> Bool {
+        let path = url.standardizedFileURL.path
+        lock.lock()
+        defer { lock.unlock() }
+        guard !paths.contains(path) else { return false }
+        paths.insert(path)
+        return true
+    }
+
+    func release(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        lock.lock()
+        paths.remove(path)
+        lock.unlock()
+    }
+}
+
 /// One design open in the editor: its engine, its file and its undo manager, with autosave.
 /// The project library opens and closes these; the engine itself holds the model.
 @MainActor
@@ -24,7 +48,9 @@ final class ProjectSession: ObservableObject, Identifiable {
     private var cancellables = Set<AnyCancellable>()
     private var saveTask: Task<Void, Never>?
 
-    init(url: URL, engine: CraftEngine) {
+    /// Fails when the same design is already open in another window (autosave would collide).
+    init?(url: URL, engine: CraftEngine) {
+        guard OpenDocumentRegistry.shared.claim(url) else { return nil }
         self.url = url
         self.store = EngineStore(engine: engine)
         self.store.undoManager = undoManager
@@ -66,6 +92,8 @@ final class ProjectSession: ObservableObject, Identifiable {
     func flush(then completion: @escaping @MainActor (_ problem: String?) -> Void) {
         saveNow(completion: completion)
     }
+
+    deinit { OpenDocumentRegistry.shared.release(url) }
 
     /// Saves as the app leaves the screen, asking the system for the time to finish writing.
     func saveInBackground() {

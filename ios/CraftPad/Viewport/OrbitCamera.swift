@@ -50,6 +50,7 @@ struct OrbitCamera {
         case .right: (yaw, pitch) = (0, 0)
         case .left: (yaw, pitch) = (.pi, 0)
         case .iso: (yaw, pitch) = (-.pi / 4, .pi / 6)
+        case .fit: break // framing only changes target and distance
         case .direction(let d):
             let n = simd_normalize(d)
             pitch = min(max(asin(min(max(n.z, -1), 1)), -1.55), 1.55)

@@ -303,6 +303,7 @@ final class EngineWorker: @unchecked Sendable {
     private final class State: @unchecked Sendable {
         let condition = NSCondition()
         var jobs: [() -> Void] = []
+        var head = 0
         var stopped = false
     }
 
@@ -313,10 +314,16 @@ final class EngineWorker: @unchecked Sendable {
         let thread = Thread {
             while true {
                 state.condition.lock()
-                while state.jobs.isEmpty, !state.stopped { state.condition.wait() }
-                guard !state.jobs.isEmpty else { state.condition.unlock(); return }
-                // Taken out before running, so what a job holds is released when it ends.
-                var job: (() -> Void)? = state.jobs.removeFirst()
+                while state.head >= state.jobs.count, !state.stopped { state.condition.wait() }
+                guard state.head < state.jobs.count else { state.condition.unlock(); return }
+                // FIFO with a head index: no O(n) removeFirst on every command.
+                var job: (() -> Void)? = state.jobs[state.head]
+                state.jobs[state.head] = {}
+                state.head += 1
+                if state.head > 64 && state.head * 2 >= state.jobs.count {
+                    state.jobs.removeFirst(state.head)
+                    state.head = 0
+                }
                 state.condition.unlock()
                 autoreleasepool {
                     job?()
@@ -361,7 +368,7 @@ enum EngineJSON {
 
 /// The UniFFI object is thread-safe (the session is behind a Rust mutex); this box only tells
 /// Swift's concurrency checking so.
-private final class EngineBox: @unchecked Sendable {
+final class EngineBox: @unchecked Sendable {
     let engine: CraftEngine
     init(_ engine: CraftEngine) { self.engine = engine }
 }
@@ -370,9 +377,9 @@ private final class EngineBox: @unchecked Sendable {
 /// main thread never waits on the kernel while a finger or the Pencil is down.
 @MainActor
 final class EngineStore: ObservableObject {
-    private let box: EngineBox
+    let box: EngineBox
     private let madeSketches = MadeSketches()
-    private let worker = EngineWorker(name: "solidcraft.engine")
+    let worker = EngineWorker(name: "solidcraft.engine")
     /// Human names of the engine commands, for the system undo menu.
     private let commandLabels: [String: String]
     /// Commands/operations in flight: `busy` stays true until the last one finishes.
@@ -404,7 +411,7 @@ final class EngineStore: ObservableObject {
     /// (so no extrude arrow is left on an imported sketch).
     @Published var importScaling = false
     /// The constraints of the sketch being edited, or of the picked sketch, for the panel under the cube.
-    @Published private(set) var constraintInfo: ConstraintInfo?
+    @Published var constraintInfo: ConstraintInfo?
     @Published var panel: Panel?
 
     @Published var tool: Tool = .select {
@@ -443,7 +450,7 @@ final class EngineStore: ObservableObject {
     /// Analyses of the sketch being edited, refreshed with it: curvature combs, open ends.
     @Published var showCombs = false { didSet { if oldValue != showCombs { analysisChanged(clearCombs: !showCombs) } } }
     @Published var showLooseEnds = false { didSet { if oldValue != showLooseEnds { analysisChanged() } } }
-    @Published private(set) var sketchAnalysis = SketchAnalysis()
+    @Published var sketchAnalysis = SketchAnalysis()
     /// The points placed so far of a shape that takes several (an arc, a spline, an ellipse…),
     /// and what each snapped to. `clickCount` mirrors their number for the hints.
     var openClicks: [SIMD2<Double>] = [] {
@@ -488,8 +495,6 @@ final class EngineStore: ObservableObject {
     @Published var sketchOp: SketchOp?
     /// The attributes panel for the picked sketch curve (radius, diameter, length…).
     @Published var sketchAttributesOpen = false
-    /// The next tap on the model/sketch picks a circular pattern's centre of rotation.
-    @Published var patternCenterPicking = false
     @Published var selection: [Selection] = [] {
         didSet {
             if activeTool != nil, selection != oldValue {
@@ -557,17 +562,13 @@ final class EngineStore: ObservableObject {
     /// The centre of the selected bodies' bounding box: what Move turns about and Scale grows from.
     var bodiesCentre: SIMD3<Double>? {
         let names = Set(selectedBodies)
-        var lo = SIMD3<Float>(repeating: .infinity), hi = SIMD3<Float>(repeating: -.infinity)
+        var lo = SIMD3<Double>(repeating: .infinity), hi = SIMD3<Double>(repeating: -.infinity)
         for mesh in meshes where names.contains(mesh.name) {
-            var i = 0
-            while i + 2 < mesh.positions.count {
-                let p = SIMD3<Float>(mesh.positions[i], mesh.positions[i + 1], mesh.positions[i + 2])
-                lo = simd_min(lo, p)
-                hi = simd_max(hi, p)
-                i += 3
-            }
+            guard mesh.boundsMin.count == 3, mesh.boundsMax.count == 3 else { continue }
+            lo = simd_min(lo, SIMD3<Double>(Double(mesh.boundsMin[0]), Double(mesh.boundsMin[1]), Double(mesh.boundsMin[2])))
+            hi = simd_max(hi, SIMD3<Double>(Double(mesh.boundsMax[0]), Double(mesh.boundsMax[1]), Double(mesh.boundsMax[2])))
         }
-        return lo.x.isFinite ? SIMD3<Double>((lo + hi) / 2) : nil
+        return lo.x.isFinite ? (lo + hi) / 2 : nil
     }
 
     // MARK: - Layout and view
@@ -742,8 +743,7 @@ final class EngineStore: ObservableObject {
                 pendingPreview = nil
             } else if activeTool != oldValue {
                 if let kind = activeTool?.kind, kind != .patternCircular, kind != .sketchPatternCircular {
-                    patternCenterPicking = false
-                }
+                            }
                 schedulePreview()
             }
         }
@@ -793,12 +793,12 @@ final class EngineStore: ObservableObject {
         Task { @MainActor [weak self] in self?.tidyOpenedDesign() }
     }
 
-    private func beginBusy() {
+    func beginBusy() {
         busyCount += 1
         if !busy { busy = true }
     }
 
-    private func endBusy() {
+    func endBusy() {
         busyCount = max(busyCount - 1, 0)
         if busyCount == 0, busy { busy = false }
     }
@@ -955,6 +955,7 @@ final class EngineStore: ObservableObject {
                     for (command, json) in encoded { last = try box.engine.execute(command: command, paramsJson: json) }
                     return last
                 } catch {
+                    CraftLog.engine.error("Batch rollback to undo depth \(depth): \(String(describing: error), privacy: .public)")
                     var tries = 0
                     while box.engine.undoDepth() > depth, tries < 64 {
                         guard (try? box.engine.undo()) != nil else { break }
@@ -1021,8 +1022,8 @@ final class EngineStore: ObservableObject {
     }
     private var pendingRefresh: RefreshRequest?
     private var refreshRunning = false
-    /// Fingerprint of the bodies last sent to the viewport (see `CraftEngine.displayFingerprint`).
-    private var lastMeshFingerprint: UInt64?
+    /// Last error shown by a refresh, so the same failure is not repeated on every redraw.
+    private var lastRefreshProblem: String?
 
     /// Reloads what the views draw: bodies, the history, and the sketches that changed. Meshing
     /// and inspecting happen on the worker; while a refresh is in flight, further requests merge
@@ -1042,22 +1043,31 @@ final class EngineStore: ObservableObject {
         let activeID = sketch?.id
         // Cached layers let a sketch-only change skip inspecting all the other sketches.
         let cachedLayers = Dictionary(uniqueKeysWithValues: sketchLayers.map { ($0.id, $0) })
-        let previousFingerprint = lastMeshFingerprint
+        let currentTimeline = self.timeline
+        // Only changed bodies cross Rust -> UniFFI -> Swift; unchanged ones stay in `self.meshes`.
+        let known: [String: UInt64] = Dictionary(uniqueKeysWithValues: meshes.map { ($0.name, $0.fingerprint) })
+        let knownJSON = (try? EngineJSON.encode(known)) ?? "{}"
         worker.async {
-            // Cheap: if no drawn body changed (e.g. a sketch stroke on a sketch no feature
-            // uses), skip meshing, the FFI copy and the GPU upload entirely.
-            let fingerprint = try? box.engine.displayFingerprint()
-            let bodyChanged = fingerprint == nil || fingerprint != previousFingerprint
-            let meshes: [BodyMesh]? = bodyChanged ? ((try? box.engine.displayMeshes()) ?? []) : nil
+            // A failed read keeps the last good state and reports once, so a design too large
+            // to mesh (or a transient engine error) never silently empties the viewport and
+            // never marks the old fingerprint as current.
+            var problem: String?
+            func read<T>(_ call: () throws -> T) -> T? {
+                do { return try call() } catch {
+                    if problem == nil { problem = Self.describe(error) }
+                    return nil
+                }
+            }
+            let delta = read { try box.engine.displayMeshesDelta(knownJson: knownJSON) }
             // Every mesh body, hidden or shown: «Convertir en sólido» must stay available on a
             // hidden or just-reopened body. Cheap enough to ask every refresh.
-            let meshNames: Set<String>? = try? Set(box.engine.meshBodies())
-            let bodyItems = (try? box.engine.bodyList()) ?? []
-            let timeline = (try? box.engine.timeline()) ?? []
-            let groups = (try? box.engine.timelineGroups()) ?? []
-            let browser = (try? box.engine.bodyBrowser()) ?? BodyBrowser(order: [], groups: [])
-            let constructions = ((try? box.engine.constructionGeometry()) ?? []).filter(\.visible)
-            let canvases = (try? box.engine.canvases()) ?? []
+            let meshNames = read { try Set(box.engine.meshBodies()) }
+            let bodyItems = read { try box.engine.bodyList() }
+            let timeline = read { try box.engine.timeline() } ?? currentTimeline
+            let groups = read { try box.engine.timelineGroups() }
+            let browser = read { try box.engine.bodyBrowser() }
+            let constructions = read { try box.engine.constructionGeometry() }?.filter(\.visible)
+            let canvases = read { try box.engine.canvases() }
             var layers: [SketchLayer] = []
             for item in timeline where item.kind == "Sketch" && !item.suppressed {
                 let dirty = request.allSketches || request.sketches.contains(item.id) || item.id == activeID || cachedLayers[item.id] == nil
@@ -1065,13 +1075,17 @@ final class EngineStore: ObservableObject {
                     layers.append(cached)
                     continue
                 }
-                guard let text = try? box.engine.execute(command: "sketch.inspect", paramsJson: "{\"sketch\": \(item.id)}"),
-                      let g = SketchGeometry(inspectReply: text, lines: try? box.engine.sketchCurves(sketch: item.id))
-                else { continue }
+                guard let text = read({ try box.engine.execute(command: "sketch.inspect", paramsJson: "{\"sketch\": \(item.id)}") }),
+                      let g = SketchGeometry(inspectReply: text,
+                                             lines: read({ try box.engine.sketchCurves(sketch: item.id) }))
+                else {
+                    if let cached = cachedLayers[item.id] { layers.append(cached) }
+                    continue
+                }
                 // The regions' real outlines come from the solver: where shapes overlap, a region is
                 // made of pieces of curves, and testing taps against whole curves would also pick
                 // its neighbours.
-                let outlines = (try? box.engine.sketchProfiles(sketch: item.id)) ?? []
+                let outlines = read { try box.engine.sketchProfiles(sketch: item.id) } ?? []
                 let shapes = g.profileShapes.compactMap { p -> SketchProfile? in
                     guard let o = outlines.first(where: { Int($0.index) == p.index }) else { return p }
                     return p.withOutline(o.loops, on: g.plane)
@@ -1079,7 +1093,7 @@ final class EngineStore: ObservableObject {
                 // 3D curves (projected onto faces, included edges) are not in the planar
                 // geometry; their polylines come apart, as segment pairs.
                 var segments = g.segments
-                for wire in (try? box.engine.sketchWires(sketch: item.id)) ?? [] {
+                for wire in (read { try box.engine.sketchWires(sketch: item.id) } ?? []) {
                     var i = 0
                     while i + 5 < wire.count {
                         segments.append(SIMD3(wire[i], wire[i + 1], wire[i + 2]))
@@ -1094,23 +1108,37 @@ final class EngineStore: ObservableObject {
             // The active sketch is one of the layers above: no second inspect.
             let activeLayer = activeID.flatMap { id in layers.first { $0.id == id } }
             Task { @MainActor in
+                if let problem, problem != self.lastRefreshProblem {
+                    CraftLog.engine.error("Refresh: \(problem, privacy: .public)")
+                    self.message = problem
+                    self.lastRefreshProblem = problem
+                } else if problem == nil {
+                    self.lastRefreshProblem = nil
+                }
                 // Only touch the viewport's meshes when they really changed: a sketch stroke or a
                 // visibility toggle must not rebuild every GPU buffer.
-                if let meshes, self.meshes != meshes {
-                    self.meshes = meshes
-                    self.meshVersion += 1
+                if let delta {
+                    if !delta.upserts.isEmpty || !delta.removed.isEmpty {
+                        var byName = Dictionary(uniqueKeysWithValues: self.meshes.map { ($0.name, $0) })
+                        for name in delta.removed { byName.removeValue(forKey: name) }
+                        for mesh in delta.upserts { byName[mesh.name] = mesh }
+                        let ordered = delta.order.compactMap { byName[$0] }
+                        if ordered != self.meshes {
+                            self.meshes = ordered
+                            self.meshVersion += 1
+                        }
+                    }
                 }
-                if bodyChanged { self.lastMeshFingerprint = fingerprint }
                 // From the engine, so it holds after reopening, undo and redo.
                 if let meshNames, self.meshBodies != meshNames { self.meshBodies = meshNames }
-                if self.bodyItems != bodyItems { self.bodyItems = bodyItems }
+                if let bodyItems, self.bodyItems != bodyItems { self.bodyItems = bodyItems }
                 self.timeline = timeline
-                if self.timelineGroups != groups { self.timelineGroups = groups }
-                if self.bodyBrowser != browser { self.bodyBrowser = browser }
+                if let groups, self.timelineGroups != groups { self.timelineGroups = groups }
+                if let browser, self.bodyBrowser != browser { self.bodyBrowser = browser }
                 // Undone, or everything shown again: Aislar is no longer in effect.
-                if self.isolatedBodies != nil, bodyItems.allSatisfy(\.visible) { self.isolatedBodies = nil }
-                if self.constructions != constructions { self.constructions = constructions }
-                if self.canvases != canvases {
+                if let bodyItems, self.isolatedBodies != nil, bodyItems.allSatisfy(\.visible) { self.isolatedBodies = nil }
+                if let constructions, self.constructions != constructions { self.constructions = constructions }
+                if let canvases, self.canvases != canvases {
                     self.canvases = canvases
                     // The one being adjusted is gone (undone, deleted): back to the list.
                     if let id = self.canvasEditing, !canvases.contains(where: { $0.id == id }) { self.canvasEditing = nil }
@@ -1157,7 +1185,7 @@ final class EngineStore: ObservableObject {
 
     /// One system undo step for `steps` engine steps (an extrude and the show of its sketch
     /// undo together).
-    private func registerUndo(named command: String, steps: Int = 1) {
+    func registerUndo(named command: String, steps: Int = 1) {
         guard let undoManager else { return }
         undoManager.registerUndo(withTarget: self) { store in
             MainActor.assumeIsolated { store.engineUndo(steps) }
@@ -1269,7 +1297,6 @@ final class EngineStore: ObservableObject {
         sketchSelection = []
         sketchOp = nil
         sketchAttributesOpen = false
-        patternCenterPicking = false
         pendingConstraint = nil
         selectedConstraintID = nil
         sketchSegments = []
@@ -2059,7 +2086,6 @@ final class EngineStore: ObservableObject {
         panel = nil
         sketchOp = nil
         sketchAttributesOpen = false
-        patternCenterPicking = false
         patternEntryOpen = nil
         rotateBubblePoint = nil
         rotateEntryAxis = nil
@@ -2074,7 +2100,7 @@ final class EngineStore: ObservableObject {
         // A circular pattern's point starts on the selected object/objects and can be dragged.
         if kind == .patternCircular, let c = bodiesCentre { tool.patternCenter = c }
         if kind == .sketchPatternCircular {
-            let c = selectionCentre
+            let c = sketchPatternCentre()
             if c != .zero { tool.patternCenter = SIMD3<Double>(c.x, c.y, 0) }
         }
         if kind.isPrimitive {
@@ -2339,11 +2365,37 @@ final class EngineStore: ObservableObject {
         kind.isSketchPattern ? sketchPatternLayer : extrudeTarget
     }
 
+    /// The sketch plane a sketch circular pattern's draggable centre lives in, in or out of
+    /// sketch editing.
+    var patternCenterSketchPlane: SketchPlane? {
+        guard activeTool?.kind == .sketchPatternCircular else { return nil }
+        return sketch?.plane ?? sketchPatternLayer?.plane
+    }
+
+    /// The initial centre of a sketch circular pattern: the middle of the picked curves while
+    /// editing, else the middle of the picked sketch's or profile's curves in its own plane.
+    private func sketchPatternCentre() -> SIMD2<Double> {
+        if sketch != nil, !sketchSelection.isEmpty { return selectionCentre }
+        guard let layer = sketchPatternLayer else { return .zero }
+        if case .profile(_, _, _, let curves)? = selection.first {
+            let pts = curves.flatMap { layer.curveSegments[$0] ?? [] }
+            if !pts.isEmpty { return Self.boxCentre(pts.map(layer.plane.local)) }
+        }
+        guard !layer.segments.isEmpty else { return .zero }
+        var lo = SIMD3<Double>(repeating: .infinity), hi = SIMD3<Double>(repeating: -.infinity)
+        for s in layer.segments {
+            lo = simd_min(lo, SIMD3<Double>(s))
+            hi = simd_max(hi, SIMD3<Double>(s))
+        }
+        guard lo.x.isFinite else { return .zero }
+        return layer.plane.local((lo + hi) / 2)
+    }
+
     /// The circular pattern's centre in world space (the draggable point's position).
     var patternCenterWorld: SIMD3<Double>? {
         guard let tool = activeTool, tool.kind.isCircularPattern else { return nil }
         if tool.kind == .sketchPatternCircular {
-            guard let plane = sketch?.plane ?? sketchPatternLayer?.plane else { return nil }
+            guard let plane = patternCenterSketchPlane else { return nil }
             return plane.world(SIMD2(tool.patternCenter.x, tool.patternCenter.y))
         }
         return tool.patternCenter
@@ -2385,7 +2437,6 @@ final class EngineStore: ObservableObject {
     func cancelTool() {
         activeTool = nil
         constructionPreview = []
-        patternCenterPicking = false
         patternEntryOpen = nil
         rotateDragAxis = nil
         rotateBubblePoint = nil
@@ -3304,7 +3355,7 @@ final class EngineStore: ObservableObject {
         guard sketch == nil, !selection.isEmpty, selection.allSatisfy(\.isEdge),
               case .edge(let body, let p)? = selection.first,
               let mesh = meshes.first(where: { $0.name == body }) else { return nil }
-        let key = "\(body)|\(p)|\(mesh.positions.count)|\(mesh.edgePoints.count)|\(meshVersion)"
+        let key = "\(body)|\(p)|\(mesh.fingerprint)"
         if let cached = edgeHandleCache, cached.key == key { return cached.value }
         let frame = Self.edgeFrame(mesh: mesh, near: p)
         let value = frame.map { ($0.origin, $0.direction) }
@@ -3319,7 +3370,7 @@ final class EngineStore: ObservableObject {
         var limit: Double?
         for case .edge(let body, let p) in selection {
             guard let mesh = meshes.first(where: { $0.name == body }) else { continue }
-            let key = "\(body)|\(p)|\(mesh.positions.count)|\(mesh.edgePoints.count)|\(meshVersion)"
+            let key = "\(body)|\(p)|\(mesh.fingerprint)"
             let l: Double?
             if let cached = edgeLimitCache[key] { l = cached } else {
                 l = Self.edgeFrame(mesh: mesh, near: p)?.limit
@@ -3521,8 +3572,6 @@ final class EngineStore: ObservableObject {
     @Published var imageImportOpen = false
     @Published var photoPickerOpen = false
 
-    static let imageExtensions = ["png", "jpg", "jpeg", "heic", "heif"]
-
     var editedCanvas: CanvasItem? { canvases.first { $0.id == canvasEditing } }
 
     /// A photo or picture to draw over: on the sketch being edited, on the picked face, else
@@ -3712,391 +3761,38 @@ final class EngineStore: ObservableObject {
     @Published var showDrawings = false
     /// The drawing open on its own screen.
     @Published var openDrawing: DrawingSummary?
-    @Published private(set) var drawingSheet: String?
-    @Published private(set) var drawingSheetSize = CGSize(width: 297, height: 210)
-    @Published private(set) var drawingPDF: Data?
-    @Published private(set) var drawingObjects: [SheetObject] = []
-    @Published private(set) var drawingCells: [String: String] = [:]
+    @Published var drawingSheet: String?
+    @Published var drawingSheetSize = CGSize(width: 297, height: 210)
+    @Published var drawingPDF: Data?
+    @Published var drawingObjects: [SheetObject] = []
+    @Published var drawingCells: [String: String] = [:]
     /// The sheet's base view (the others are projected from it and follow its style).
-    @Published private(set) var drawingBaseView: String?
+    @Published var drawingBaseView: String?
     /// Hidden edges drawn dashed in the views.
-    @Published private(set) var drawingHidden = false
+    @Published var drawingHidden = false
     @Published var drawingMode: DrawingMode = .select
     @Published var roundDimension: RoundDimension = .auto
     /// What a tap in Elegir picked: a view, a dimension…
     @Published var drawingPicked: SheetObject?
     /// Ángulo: the first edge tapped, waiting for the second.
-    @Published private(set) var angleFirst: [String: Any]?
-    @Published private(set) var drawingBusy = false
-    private var drawingTapTask: Task<Void, Never>?
+    @Published var angleFirst: [String: Any]?
+    @Published var drawingBusy = false
+    /// Incremented whenever a drawing is opened, created or closed, so async work from an old
+    /// drawing cannot overwrite the state of the one now on screen.
+    var drawingEpoch = 0
+    func nextDrawingEpoch() -> Int {
+        drawingEpoch += 1
+        drawingTapTask?.cancel()
+        drawingTapTask = nil
+        return drawingEpoch
+    }
+    var drawingTapTask: Task<Void, Never>?
     /// A file from the drawing screen for the share sheet (its own: the editor below has one).
     @Published var drawingShare: ShareItem?
     /// Engine steps of each change made on the drawing screen, for its own Deshacer.
-    @Published private(set) var drawingUndo: [Int] = []
+    @Published var drawingUndo: [Int] = []
 
     struct DrawingFailure: Error { let text: String }
-
-    /// One engine command on the worker. Drawing commands go straight to the engine: the model
-    /// isn't refreshed while a drawing is open (its commands wait for drawing.close).
-    func engineCall(_ command: String, _ params: [String: Any] = [:]) async throws -> (reply: [String: Any], steps: Int) {
-        let json = try EngineJSON.encode(params)
-        let box = self.box
-        return try await withCheckedThrowingContinuation { cont in
-            worker.async {
-                let depth = box.engine.undoDepth()
-                do {
-                    let text = try box.engine.execute(command: command, paramsJson: json)
-                    let steps = Int(box.engine.undoDepth() - depth)
-                    let reply = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
-                    cont.resume(returning: (reply, max(steps, 0)))
-                } catch {
-                    cont.resume(throwing: DrawingFailure(text: Self.describe(error)))
-                }
-            }
-        }
-    }
-
-    func loadDrawings() {
-        Task {
-            guard let r = try? await engineCall("drawing.list") else { return }
-            drawings = (r.reply["drawings"] as? [[String: Any]] ?? []).compactMap { d in
-                guard let id = d["id"] as? String else { return nil }
-                return DrawingSummary(id: id, name: d["name"] as? String ?? "Plano", sheets: (d["sheets"] as? NSNumber)?.intValue ?? 1)
-            }
-        }
-    }
-
-    /// Nuevo plano: the front, top, right and isometric views fitted on the paper, with the
-    /// title block, then opened.
-    func createDrawing(_ paper: DrawingPaper, portrait: Bool = false) {
-        guard !meshes.isEmpty else {
-            message = "Primero haz un cuerpo: el plano dibuja las vistas del modelo."
-            return
-        }
-        if measuring { stopMeasure() }
-        cancelTool()
-        Task {
-            do {
-                drawingBusy = true
-                defer { drawingBusy = false }
-                let name = "Plano \(drawings.count + 1)"
-                let made = try await engineCall("drawing.create", ["name": name, "template": paper.template, "standard_views": true, "reply": "short"])
-                guard let id = made.reply["id"] as? String else { return }
-                let sheet = ((made.reply["sheets"] as? [[String: Any]])?.first?["id"] as? String)
-                if let sheet, paper == .letter || portrait {
-                    var p: [String: Any] = ["sheet": sheet, "orientation": portrait ? "portrait" : "landscape"]
-                    if paper == .letter { p["size"] = paper.size }
-                    _ = try await engineCall("drawing.sheet.set", p)
-                }
-                // Hidden edges dashed, as a workshop drawing has them.
-                let ins = try await engineCall("drawing.inspect").reply
-                let sheetInfo = (ins["sheets"] as? [[String: Any]])?.first
-                let views = sheetInfo?["views"] as? [[String: Any]] ?? []
-                if let base = views.first(where: { $0["kind"] as? String == "base" })?["id"] as? String {
-                    _ = try? await engineCall("drawing.view.edit", ["view": base, "set": ["visual_style": "visible_hidden"]])
-                }
-                await composeTitleCells()
-                drawingUndo = []
-                drawingMode = .select
-                openDrawing = DrawingSummary(id: id, name: name, sheets: 1)
-                showDrawings = false
-                await reloadDrawing()
-                loadDrawings()
-            } catch {
-                message = (error as? DrawingFailure)?.text ?? "No se pudo crear el plano."
-            }
-        }
-    }
-
-    func openDrawing(_ d: DrawingSummary) {
-        if measuring { stopMeasure() }
-        cancelTool()
-        Task {
-            do {
-                _ = try await engineCall("drawing.open", ["drawing": d.id, "reply": "short"])
-                await composeTitleCells()
-                drawingUndo = []
-                drawingMode = .select
-                openDrawing = d
-                showDrawings = false
-                await reloadDrawing()
-            } catch {
-                message = (error as? DrawingFailure)?.text ?? "No se pudo abrir el plano."
-            }
-        }
-    }
-
-    /// Listo: back to the model, which takes commands again.
-    func closeDrawing() {
-        Task {
-            _ = try? await engineCall("drawing.close")
-            openDrawing = nil
-            drawingPDF = nil
-            drawingPicked = nil
-            angleFirst = nil
-            drawingUndo = []
-            loadDrawings()
-            refresh()
-        }
-    }
-
-    func deleteDrawing(_ d: DrawingSummary) {
-        Task {
-            do {
-                _ = try await engineCall("drawing.delete", ["drawing": d.id])
-                loadDrawings()
-            } catch {
-                message = (error as? DrawingFailure)?.text ?? "No se pudo eliminar el plano."
-            }
-        }
-    }
-
-    /// The open drawing's sheet again: its size, title block, where each thing sits, and the
-    /// page itself, drawn from the model as it is now.
-    func reloadDrawing() async {
-        do {
-            let ins = try await engineCall("drawing.inspect").reply
-            guard let sheet = (ins["sheets"] as? [[String: Any]])?.first, let sid = sheet["id"] as? String else { return }
-            if let name = ins["name"] as? String, var d = openDrawing { d.name = name; openDrawing = d }
-            drawingSheet = sid
-            if let s = sheet["size_mm"] as? [Double], s.count == 2 { drawingSheetSize = CGSize(width: s[0], height: s[1]) }
-            var cells: [String: String] = [:]
-            for c in sheet["title_block_cells"] as? [[String: Any]] ?? [] {
-                if let n = c["name"] as? String { cells[n] = c["text"] as? String ?? "" }
-            }
-            drawingCells = cells
-            let views = sheet["views"] as? [[String: Any]] ?? []
-            drawingBaseView = views.first(where: { $0["kind"] as? String == "base" })?["id"] as? String
-            if let base = drawingBaseView,
-               let seen = try? await engineCall("drawing.view.inspect", ["view": base]).reply,
-               let style = (seen["settings"] as? [String: Any])?["visual_style"] as? [String: Any] {
-                drawingHidden = (style["value"] as? String)?.contains("hidden") ?? false
-            }
-            let scene = try await engineCall("drawing.scene", ["sheet": sid]).reply
-            drawingObjects = (scene["objects"] as? [[String: Any]] ?? []).compactMap { o in
-                guard let id = o["object"] as? String, let kind = o["kind"] as? String, kind != "drawing_border",
-                      let b = o["bounds_mm"] as? [String: Any], let lo = b["min"] as? [Double], let hi = b["max"] as? [Double],
-                      lo.count == 2, hi.count == 2 else { return nil }
-                return SheetObject(id: id, kind: kind, rect: CGRect(x: lo[0], y: lo[1], width: hi[0] - lo[0], height: hi[1] - lo[1]))
-            }
-            let url = FileManager.default.temporaryDirectory.appendingPathComponent("craftpad-plano.pdf")
-            _ = try await engineCall("drawing.export", ["sheet": sid, "format": "pdf", "path": url.path, "stamp": false])
-            drawingPDF = try? Data(contentsOf: url)
-            if let picked = drawingPicked { drawingPicked = drawingObjects.first { $0.id == picked.id } }
-        } catch {
-            message = (error as? DrawingFailure)?.text ?? "No se pudo dibujar el plano."
-        }
-    }
-
-    /// A change to the drawing, one Deshacer step, then the sheet again.
-    @discardableResult
-    private func drawingChange(_ command: String, _ params: [String: Any]) async -> [String: Any]? {
-        do {
-            let r = try await engineCall(command, params)
-            if r.steps > 0 { drawingUndo.append(r.steps) }
-            await reloadDrawing()
-            return r.reply
-        } catch {
-            message = (error as? DrawingFailure)?.text ?? "No se pudo cambiar el plano."
-            return nil
-        }
-    }
-
-    func undoDrawing() {
-        guard let steps = drawingUndo.popLast() else { return }
-        let box = self.box
-        Task {
-            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
-                worker.async {
-                    for _ in 0..<steps { try? box.engine.undo() }
-                    cont.resume()
-                }
-            }
-            drawingPicked = nil
-            await reloadDrawing()
-        }
-    }
-
-    func setDrawingPaper(_ paper: DrawingPaper, portrait: Bool) {
-        guard let sheet = drawingSheet else { return }
-        Task {
-            let r = await drawingChange("drawing.sheet.set", ["sheet": sheet, "size": paper.size, "orientation": portrait ? "portrait" : "landscape"])
-            if let out = r?["outside"] as? [Any], !out.isEmpty {
-                message = "Alguna vista queda fuera de la hoja o sobre el cajetín: muévela con «Mover vistas»."
-            }
-        }
-    }
-
-    /// The title block: each typed cell shown over its value; empty gives the value back.
-    func setTitleCells(_ values: [String: String]) {
-        guard let sheet = drawingSheet else { return }
-        var overrides: [String: Any] = [:]
-        for (k, v) in values {
-            let t = v.trimmingCharacters(in: .whitespaces)
-            overrides[k] = t.isEmpty ? NSNull() : t
-        }
-        Task { await drawingChange("drawing.sheet.set", ["sheet": sheet, "title_block_overrides": overrides]) }
-    }
-
-    func renameDrawing(_ name: String) {
-        let t = name.trimmingCharacters(in: .whitespaces)
-        guard !t.isEmpty else { return }
-        Task { await drawingChange("drawing.set", ["name": t]) }
-    }
-
-    func moveDrawingView(_ id: String, to centre: CGPoint) {
-        Task {
-            let r = await drawingChange("drawing.view.move", ["view": id, "to_mm": [Double(centre.x), Double(centre.y)]])
-            if let out = r?["outside"] as? [Any], !out.isEmpty { message = "La vista queda fuera de la hoja o sobre el cajetín." }
-        }
-    }
-
-    /// A tap on the sheet, in paper millimetres, as the mode says: pick, or dimension what is there.
-    func drawingTap(at p: CGPoint, band: Double) {
-        guard let sheet = drawingSheet else { return }
-        let point = [Double(p.x), Double(p.y)]
-        // Taps made while the sheet is redrawn wait their turn instead of being lost.
-        let previous = drawingTapTask
-        drawingTapTask = Task {
-            await previous?.value
-            drawingBusy = true
-            defer { drawingBusy = false }
-            switch drawingMode {
-            case .select, .move:
-                let hit = try? await engineCall("drawing.scene.hit", ["sheet": sheet, "point_mm": point, "band_mm": band]).reply
-                if let h = hit?["hit"] as? [String: Any], let id = h["object"] as? String {
-                    drawingPicked = drawingObjects.first { $0.id == id }
-                } else {
-                    drawingPicked = nil
-                }
-            case .dimension, .angle:
-                guard let r = try? await engineCall("drawing.scene.line", ["sheet": sheet, "point_mm": point, "band_mm": band]).reply,
-                      let line = r["line"] as? [String: Any], let view = line["view"] as? String,
-                      let body = line["body"] as? String, let source = line["source"] as? [String: Any] else {
-                    message = "Toca una línea de una vista."
-                    return
-                }
-                let kind = source["kind"] as? String
-                if drawingMode == .angle {
-                    guard kind == "edge", let index = source["edge"] else {
-                        message = "El ángulo se mide entre dos aristas rectas."
-                        return
-                    }
-                    guard let first = angleFirst else {
-                        angleFirst = ["body": body, "index": index, "view": view]
-                        return
-                    }
-                    angleFirst = nil
-                    guard first["view"] as? String == view else {
-                        message = "Las dos aristas del ángulo tienen que estar en la misma vista."
-                        return
-                    }
-                    let a: [String: Any] = ["body": first["body"] ?? body, "index": first["index"] ?? 0]
-                    await drawingChange("drawing.dimension.add", ["view": view, "kind": ["angle": ["a": a, "b": ["body": body, "index": index]]]])
-                    return
-                }
-                if kind == "silhouette", let face = source["face"] {
-                    // A cylinder seen side on: its diameter between the two outlines.
-                    await drawingChange("drawing.dimension.add", ["view": view, "kind": ["cylinder": ["face": ["body": body, "index": face]]]])
-                    return
-                }
-                guard let index = source["edge"] else { return }
-                let edge: [String: Any] = ["body": body, "index": index]
-                var radial: [String: Any] = ["edge": edge]
-                if roundDimension != .auto { radial["diameter"] = roundDimension == .diameter }
-                // A round edge seen face on: its radius or diameter; otherwise its length.
-                if let r = try? await engineCall("drawing.dimension.add", ["view": view, "kind": ["radial": radial]]) {
-                    if r.steps > 0 { drawingUndo.append(r.steps) }
-                    await reloadDrawing()
-                    return
-                }
-                if roundDimension != .auto {
-                    message = "Esa línea no es un círculo ni un arco visto de frente: se acota su longitud."
-                }
-                await drawingChange("drawing.dimension.add", ["view": view, "kind": ["length": ["edge": edge]]])
-            }
-        }
-    }
-
-    func deleteDrawingPicked() {
-        guard let picked = drawingPicked, let drawing = openDrawing?.id else { return }
-        drawingPicked = nil
-        Task { await drawingChange("selection.delete", ["items": [["type": "drawing", "drawing": drawing, "object": picked.id]]]) }
-    }
-
-    func cancelAngle() { angleFirst = nil }
-
-    /// The sketch Exportar offers in 2D: the one picked, else the one being edited.
-    var exportableSketch: (id: UInt64, name: String)? {
-        if case .sketch(let id, let name)? = selection.first { return (id, name) }
-        if let id = sketch?.id { return (id, sketchLayers.first { $0.id == id }?.name ?? "Boceto") }
-        return nil
-    }
-
-    /// A sketch as a DXF (millimetres, true arcs and circles) or SVG, to the share sheet.
-    func exportSketch(_ id: UInt64, name: String, format: String) {
-        let safe = name.components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|")).joined(separator: "-")
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Bocetos", isDirectory: true)
-            .appendingPathComponent(UUID().uuidString, isDirectory: true)
-        Task {
-            do {
-                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                let r = try await engineCall("sketch.export_\(format)", ["sketch": NSNumber(value: id)]).reply
-                guard let text = r[format] as? String else { throw DrawingFailure(text: "El motor no devolvió el \(format.uppercased()).") }
-                let url = folder.appendingPathComponent(safe.isEmpty ? "Boceto" : safe).appendingPathExtension(format)
-                try Data(text.utf8).write(to: url, options: .atomic)
-                shareItem = ShareItem(urls: [url])
-            } catch {
-                message = (error as? DrawingFailure)?.text ?? "No se pudo exportar el boceto: \(error.localizedDescription)"
-            }
-        }
-    }
-
-    /// A file name from iPad can come decomposed (n + combining tilde), which the sheet's
-    /// lettering draws over the next letter («Disenõ»): the title block gets the composed form.
-    private func composeTitleCells() async {
-        guard let ins = try? await engineCall("drawing.inspect").reply,
-              let sheet = (ins["sheets"] as? [[String: Any]])?.first, let sid = sheet["id"] as? String else { return }
-        var fixed: [String: Any] = [:]
-        for c in sheet["title_block_cells"] as? [[String: Any]] ?? [] {
-            guard let n = c["name"] as? String, let t = c["text"] as? String else { continue }
-            let composed = t.precomposedStringWithCanonicalMapping
-            if composed.unicodeScalars.count != t.unicodeScalars.count { fixed[n] = composed }
-        }
-        if !fixed.isEmpty { _ = try? await engineCall("drawing.sheet.set", ["sheet": sid, "title_block_overrides": fixed]) }
-    }
-
-    func toggleHiddenLines() {
-        guard let base = drawingBaseView else { return }
-        Task { await drawingChange("drawing.view.edit", ["view": base, "set": ["visual_style": drawingHidden ? "visible" : "visible_hidden"]]) }
-    }
-
-    var angleFirstPending: Bool { angleFirst != nil }
-
-    /// The sheet as a PDF (vector, real text), SVG or DXF (millimetres, layers by line kind),
-    /// to the share sheet.
-    func exportDrawing(_ format: String) {
-        guard let sheet = drawingSheet else { return }
-        let base = (openDrawing?.name ?? "Plano").replacingOccurrences(of: "/", with: "-")
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Planos", isDirectory: true)
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent("\(base).\(format)")
-        try? FileManager.default.removeItem(at: url)
-        Task {
-            do {
-                var p: [String: Any] = ["sheet": sheet, "format": format]
-                if format == "pdf" { p["path"] = url.path }
-                let r = try await engineCall("drawing.export", p).reply
-                if format != "pdf" {
-                    guard let text = r[format] as? String else { throw DrawingFailure(text: "El motor no devolvió el \(format.uppercased()).") }
-                    try Data(text.utf8).write(to: url, options: .atomic)
-                }
-                drawingShare = ShareItem(urls: [url])
-            } catch {
-                message = (error as? DrawingFailure)?.text ?? "No se pudo exportar el plano: \(error.localizedDescription)"
-            }
-        }
-    }
 
     // MARK: - Vista de sección
 
@@ -4966,1503 +4662,6 @@ final class EngineStore: ObservableObject {
     }
 }
 
-// MARK: - Modelling tools (kept in this file: the Xcode project lists files one by one)
-
-
-/// The modelling tools, each with a panel of its own (UI/ToolPanels.swift).
-enum ToolKind: String, CaseIterable, Identifiable {
-    case extrude, revolve, fillet, chamfer, shell, offsetFace
-    case move, rotate, scale, mirror, patternLinear, patternCircular
-    case sketchPatternLinear, sketchPatternCircular
-    case union, subtract, intersect
-    case box, cylinder, sphere, cone, torus
-    case constructPlane, constructAxis, constructPoint
-    case sweep, loft
-    case splitBody, splitFace, replaceFace, edgeOffset
-    case align, draft, hole, thread
-    var id: String { rawValue }
-
-    /// Dividir cuerpo, dividir cara, reemplazar cara y desfase de arista: faces, edges and a
-    /// cutting plane, face or sketch line, tapped one after another.
-    var isFaceTool: Bool { [.splitBody, .splitFace, .replaceFace, .edgeOffset, .align, .draft, .hole, .thread].contains(self) }
-    /// Face tools that work on one face at a time: a new tap replaces it.
-    var takesOneFace: Bool { [.replaceFace, .edgeOffset, .align, .hole].contains(self) }
-
-    /// Barrido and Recubrir: built from figures, faces and curves tapped one after another.
-    var isGuided: Bool { self == .sweep || self == .loft }
-
-    /// Caja, cilindro, esfera, cono y toroide: a body placed on the grid or on a face.
-    var isPrimitive: Bool { [.box, .cylinder, .sphere, .cone, .torus].contains(self) }
-    /// Planes, axes and points of construction, from the references tapped.
-    var isConstruct: Bool { [.constructPlane, .constructAxis, .constructPoint].contains(self) }
-
-    /// Patterns of sketch curves and points (engine sketch.pattern.*) rather than 3D bodies.
-    var isSketchPattern: Bool { self == .sketchPatternLinear || self == .sketchPatternCircular }
-    var isSolidPattern: Bool { self == .patternLinear || self == .patternCircular }
-    var isPattern: Bool { isSketchPattern || isSolidPattern }
-    var isCircularPattern: Bool { self == .patternCircular || self == .sketchPatternCircular }
-    var isLinearPattern: Bool { self == .patternLinear || self == .sketchPatternLinear }
-
-    /// The modelling tools in the left bar; the rest live in the menus and the context menu.
-    static let rail: [ToolKind] = [.extrude, .revolve, .fillet, .chamfer, .shell]
-
-    var title: String {
-        switch self {
-        case .extrude: "Extruir"
-        case .revolve: "Revolución"
-        case .fillet: "Redondear"
-        case .chamfer: "Chaflán"
-        case .shell: "Vaciar"
-        case .offsetFace: "Desfasar cara"
-        case .move: "Mover/Rotar"
-        case .rotate: "Girar en 3D"
-        case .scale: "Escalar"
-        case .mirror: "Simetría"
-        case .patternLinear, .sketchPatternLinear: "Patrón lineal"
-        case .patternCircular, .sketchPatternCircular: "Patrón circular"
-        case .union: "Unión"
-        case .subtract: "Restar"
-        case .intersect: "Intersecar"
-        case .box: "Caja"
-        case .cylinder: "Cilindro"
-        case .sphere: "Esfera"
-        case .cone: "Cono"
-        case .torus: "Toroide"
-        case .constructPlane: "Plano de construcción"
-        case .constructAxis: "Eje de construcción"
-        case .constructPoint: "Punto de construcción"
-        case .sweep: "Barrido"
-        case .loft: "Recubrir"
-        case .splitBody: "Dividir cuerpo"
-        case .splitFace: "Dividir cara"
-        case .replaceFace: "Reemplazar cara"
-        case .edgeOffset: "Desfase de arista"
-        case .align: "Alinear"
-        case .draft: "Desmoldeo"
-        case .hole: "Agujero"
-        case .thread: "Rosca"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .extrude: "square.stack.3d.up"
-        case .revolve: "arrow.triangle.2.circlepath"
-        case .fillet: "rectangle.roundedtop"
-        case .chamfer: "pentagon"
-        case .shell: "cube.transparent"
-        case .offsetFace: "square.stack"
-        case .move: "move.3d"
-        case .rotate: "rotate.3d"
-        case .scale: "arrow.up.left.and.arrow.down.right"
-        case .mirror: "arrow.left.and.right.righttriangle.left.righttriangle.right"
-        case .patternLinear, .sketchPatternLinear: "square.grid.3x1.below.line.grid.1x2"
-        case .patternCircular, .sketchPatternCircular: "circle.grid.cross"
-        case .union: "square.fill.on.square.fill"
-        case .subtract: "square.on.square.dashed"
-        case .intersect: "square.on.square.intersection.dashed"
-        case .box: "cube"
-        case .cylinder: "cylinder"
-        case .sphere: "globe"
-        case .cone: "cone"
-        case .torus: "smallcircle.circle"
-        case .constructPlane: "square.3.layers.3d"
-        case .constructAxis: "line.diagonal"
-        case .constructPoint: "smallcircle.filled.circle"
-        case .sweep: "point.topleft.down.to.point.bottomright.filled.curvepath"
-        case .loft: "square.stack.3d.forward.dottedline"
-        case .splitBody: "rectangle.split.2x1"
-        case .splitFace: "rectangle.split.1x2"
-        case .replaceFace: "rectangle.2.swap"
-        case .edgeOffset: "square.on.square.dashed"
-        case .align: "align.horizontal.center"
-        case .draft: "trapezoid.and.line.vertical"
-        case .hole: "circle.circle"
-        case .thread: "screwdriver"
-        }
-    }
-
-    var command: String {
-        switch self {
-        case .extrude: "solid.extrude"
-        case .revolve: "solid.revolve"
-        case .fillet: "solid.fillet"
-        case .chamfer: "solid.chamfer"
-        case .shell: "solid.shell"
-        case .offsetFace: "solid.offset_face"
-        case .move, .rotate: "solid.move"
-        case .scale: "solid.scale"
-        case .mirror: "solid.mirror"
-        case .patternLinear: "solid.pattern.rectangular"
-        case .patternCircular: "solid.pattern.circular"
-        case .sketchPatternLinear: "sketch.pattern.rectangular"
-        case .sketchPatternCircular: "sketch.pattern.circular"
-        case .union, .subtract, .intersect: "solid.combine"
-        case .box: "solid.box"
-        case .cylinder: "solid.cylinder"
-        case .sphere: "solid.sphere"
-        case .cone: "solid.cone"
-        case .torus: "solid.torus"
-        case .constructPlane: "construct.plane"
-        case .constructAxis: "construct.axis"
-        case .constructPoint: "construct.point"
-        case .sweep: "solid.sweep"
-        case .loft: "solid.loft"
-        case .splitBody: "solid.split_body"
-        case .splitFace: "solid.split_face"
-        case .replaceFace: "solid.replace_face"
-        case .edgeOffset: "surface.offset_curve"
-        case .align: "solid.align"
-        case .draft: "solid.draft"
-        case .hole: "solid.hole"
-        case .thread: "solid.thread"
-        }
-    }
-
-    /// What has to be picked first, in words.
-    var needs: String {
-        switch self {
-        case .extrude: "un boceto con una figura cerrada, o una cara plana"
-        case .revolve: "un boceto con una figura cerrada"
-        case .fillet, .chamfer: "una o más aristas"
-        case .shell: "las caras que quieres abrir (o ninguna, para un sólido hueco cerrado)"
-        case .offsetFace: "una o más caras"
-        case .move, .mirror, .patternLinear, .patternCircular: "un cuerpo (o una cara o arista suya)"
-        case .scale: "un cuerpo (o una cara o arista suya) o un boceto"
-        case .rotate: "un cuerpo (o una cara o arista suya) o un boceto"
-        case .sketchPatternLinear, .sketchPatternCircular: "uno o más objetos del boceto (círculos, líneas, arcos…)"
-        case .union, .subtract, .intersect: "dos o más cuerpos: el primero es el que se queda"
-        case .box, .cylinder, .sphere, .cone, .torus: "un punto de la cuadrícula o de una cara"
-        case .constructPlane: "una cara plana, un plano, una arista o puntos"
-        case .constructAxis: "una arista, una cara redonda, dos puntos o dos planos"
-        case .constructPoint: "una esquina, una arista, un círculo o planos"
-        case .sweep: "una figura cerrada o una cara plana, y después las líneas o aristas de su recorrido"
-        case .loft: "dos o más figuras cerradas o caras planas, en orden"
-        case .splitBody: "un cuerpo, y después un plano, una cara o una línea de boceto que lo corte"
-        case .splitFace: "una o más caras, y después un plano, una cara o un boceto que las corte"
-        case .replaceFace: "una cara plana, y después el plano o la cara paralela donde llevarla"
-        case .edgeOffset: "una cara y una arista suya"
-        case .align: "una cara del cuerpo que se mueve, y después la cara o el plano donde va"
-        case .draft: "las caras que se inclinan"
-        case .hole: "el punto de una cara donde va el agujero"
-        case .thread: "una cara redonda (un eje o un agujero)"
-        }
-    }
-
-    /// Tools that work on whole bodies.
-    var onBodies: Bool {
-        switch self {
-        case .move, .rotate, .scale, .mirror, .patternLinear, .patternCircular, .union, .subtract, .intersect: true
-        default: false
-        }
-    }
-}
-
-enum WorldAxis: String, CaseIterable, Identifiable {
-    case x = "X", y = "Y", z = "Z"
-    var id: String { rawValue }
-    var vector: [Double] {
-        switch self {
-        case .x: [1, 0, 0]
-        case .y: [0, 1, 0]
-        case .z: [0, 0, 1]
-        }
-    }
-}
-
-enum MirrorPlane: String, CaseIterable, Identifiable {
-    case yz = "YZ", xz = "XZ", xy = "XY"
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .yz: "YZ (izquierda/derecha)"
-        case .xz: "XZ (delante/detrás)"
-        case .xy: "XY (arriba/abajo)"
-        }
-    }
-}
-
-enum RevolveAxis: String, CaseIterable, Identifiable {
-    case sketchX = "x", sketchY = "y", worldX = "X", worldY = "Y", worldZ = "Z", pickedEdge = "edge"
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .sketchX: "Eje x del boceto"
-        case .sketchY: "Eje y del boceto"
-        case .worldX: "Eje X"
-        case .worldY: "Eje Y"
-        case .worldZ: "Eje Z"
-        case .pickedEdge: "Arista seleccionada"
-        }
-    }
-}
-
-/// What sets the copies along a pattern direction or around a circle: the gap between
-/// neighbours (Separación) or the span from the original to the last copy (Total).
-enum PatternMeasureMode: String, CaseIterable, Identifiable {
-    case spacing, total
-    var id: String { rawValue }
-    var title: String { self == .spacing ? "Separación" : "Total" }
-}
-
-/// How a circular pattern orients its copies: Girado turns each copy about its own centre as it
-/// goes around; Uniforme only moves them around the centre, keeping the original orientation.
-enum PatternOrientation: String, CaseIterable, Identifiable {
-    case uniform, rotated
-    var id: String { rawValue }
-    var title: String { self == .uniform ? "Uniforme" : "Girado" }
-}
-
-/// A pattern value being typed with the calculator.
-enum PatternEntry: Equatable {
-    case angle, quantity, distance
-    case quantity2, distance2
-}
-
-enum ShellDirection: String, CaseIterable, Identifiable {
-    case inside, outside, both
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .inside: "Hacia dentro"
-        case .outside: "Hacia fuera"
-        case .both: "Ambos lados"
-        }
-    }
-}
-
-/// A face or edge picked on the model for a circular pattern's centre of rotation. The engine
-/// follows that geometry's own axis (a straight/circular edge, or a cylinder/cone/torus face).
-struct PatternCenterRef: Equatable {
-    enum Kind { case face, edge }
-    let kind: Kind
-    let body: String
-    let point: [Double]
-}
-
-/// A value of a primitive or a construction tool, typed with the calculator.
-enum ToolField: String, Identifiable {
-    case length, width, height, radius, topRadius, tube, offset, angle, position, twist, endScale, edgeDistance
-    case draftAngle, holeDiameter, holeDepth
-    var id: String { rawValue }
-
-    func title(_ kind: ToolKind) -> String {
-        switch self {
-        case .length: "Largo (X)"
-        case .width: "Ancho (Y)"
-        case .height: kind == .box ? "Alto (Z)" : "Altura"
-        case .radius: kind == .torus ? "Radio del anillo" : "Radio"
-        case .topRadius: "Radio de arriba"
-        case .tube: "Radio del tubo"
-        case .offset: "Desfase"
-        case .angle: "Ángulo"
-        case .position: "Posición en la arista"
-        case .twist: "Giro a lo largo"
-        case .endScale: "Escala al final"
-        case .edgeDistance: "Distancia"
-        case .draftAngle: "Ángulo"
-        case .holeDiameter: "Diámetro"
-        case .holeDepth: "Profundidad"
-        }
-    }
-
-    var unit: String {
-        switch self {
-        case .angle, .twist, .draftAngle: "°"
-        case .position: ""
-        case .endScale: "×"
-        default: "mm"
-        }
-    }
-
-    var hint: String {
-        switch self {
-        case .offset: "Milímetros desde la referencia. Negativo va hacia el otro lado."
-        case .angle: "Grados que gira el plano sobre la línea."
-        case .position: "De 0 (un extremo) a 1 (el otro); 0,5 es la mitad."
-        case .topRadius: "0 acaba en punta."
-        case .twist: "Grados que gira la figura de un extremo al otro del recorrido; 0 no gira."
-        case .endScale: "Tamaño de la figura al final: 1 igual, 0,5 la mitad, 2 el doble."
-        case .edgeDistance: "Milímetros desde la arista, medidos sobre la cara."
-        case .draftAngle: "Grados que se inclinan las caras respecto a la dirección de desmoldeo."
-        case .holeDepth: "Milímetros desde la cara; 0 atraviesa todo el cuerpo."
-        default: "Milímetros."
-        }
-    }
-
-    /// The fields each tool shows.
-    static func fields(_ tool: ToolState) -> [ToolField] {
-        switch tool.kind {
-        case .box: [.length, .width, .height]
-        case .cylinder: [.radius, .height]
-        case .cone: [.radius, .topRadius, .height]
-        case .sphere: [.radius]
-        case .torus: [.radius, .tube]
-        case .sweep: [.twist, .endScale]
-        case .loft, .splitBody, .splitFace, .replaceFace: []
-        case .edgeOffset: [.edgeDistance]
-        case .draft: [.draftAngle]
-        case .hole: tool.holeThread.isEmpty ? [.holeDiameter, .holeDepth] : [.holeDepth]
-        case .align, .thread: []
-        default:
-            switch tool.constructValue {
-            case .offset?: [.offset]
-            case .angle?: [.angle]
-            case .position?: [.position]
-            case nil: []
-            }
-        }
-    }
-
-    func value(_ t: ToolState) -> Double {
-        switch self {
-        case .length: t.boxSize.x
-        case .width: t.boxSize.y
-        case .height: t.kind == .box ? t.boxSize.z : t.primitiveHeight
-        case .radius: t.primitiveRadius
-        case .topRadius: t.topRadius
-        case .tube: t.tubeRadius
-        case .offset: t.constructOffset
-        case .angle: t.constructAngle
-        case .position: t.constructPosition
-        case .twist: t.sweepTwist
-        case .endScale: t.sweepScale
-        case .edgeDistance: t.edgeOffsetDistance
-        case .draftAngle: t.draftAngle
-        case .holeDiameter: t.holeDiameter
-        case .holeDepth: t.holeDepth
-        }
-    }
-
-    /// Sets it if it can take `v`; false otherwise.
-    @discardableResult
-    func set(_ v: Double, on t: inout ToolState) -> Bool {
-        switch self {
-        case .offset: t.constructOffset = v
-        case .angle: t.constructAngle = v
-        case .twist:
-            guard abs(v) <= 1440 else { return false }
-            t.sweepTwist = v
-        case .endScale:
-            guard v >= 0.01, v <= 100 else { return false }
-            t.sweepScale = v
-        case .topRadius:
-            guard v >= 0 else { return false }
-            t.topRadius = v
-        case .position:
-            guard v >= 0, v <= 1 else { return false }
-            t.constructPosition = v
-        case .draftAngle:
-            guard abs(v) > 0, abs(v) < 89 else { return false }
-            t.draftAngle = v
-        case .holeDepth:
-            guard v >= 0 else { return false }
-            t.holeDepth = v
-        default:
-            guard v > 0 else { return false }
-            switch self {
-            case .length: t.boxSize.x = v
-            case .width: t.boxSize.y = v
-            case .height: if t.kind == .box { t.boxSize.z = v } else { t.primitiveHeight = v }
-            case .radius: t.primitiveRadius = v
-            case .edgeDistance: t.edgeOffsetDistance = v
-            case .holeDiameter: t.holeDiameter = v
-            default: t.tubeRadius = v
-            }
-        }
-        return true
-    }
-}
-
-/// What a primitive does with the body it is placed on.
-enum PrimitiveOperation: String, CaseIterable, Identifiable {
-    case new, join, cut
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .new: "Cuerpo nuevo"
-        case .join: "Unir"
-        case .cut: "Restar"
-        }
-    }
-}
-
-/// A figure a sweep or loft is made from: a closed region of a sketch, or a planar face.
-enum FeatureSection: Equatable {
-    case region(sketch: UInt64, name: String, index: Int, curves: [String])
-    case face(point: SIMD3<Double>, normal: SIMD3<Double>, body: String)
-
-    var title: String {
-        switch self {
-        case .region(_, let name, _, _): "Figura de \(name)"
-        case .face(_, _, let body): "Cara de \(body)"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .region: "pencil.and.outline"
-        case .face: "square.fill"
-        }
-    }
-
-    var body: String? {
-        if case .face(_, _, let b) = self { return b }
-        return nil
-    }
-
-    func same(_ o: FeatureSection) -> Bool {
-        switch (self, o) {
-        case let (.region(a, _, i, _), .region(b, _, j, _)): a == b && i == j
-        case let (.face(p, _, _), .face(q, _, _)): simd_distance(p, q) < 0.5
-        default: false
-        }
-    }
-}
-
-/// A face tapped for a face tool.
-struct FacePick: Equatable {
-    let body: String
-    let point: SIMD3<Double>
-    let normal: SIMD3<Double>
-    func same(_ o: FacePick) -> Bool { body == o.body && simd_distance(point, o.point) < 1e-6 }
-}
-
-/// What splits a body or faces, or where a replaced face goes: an origin or construction
-/// plane, a face of a body (its surface extended), or lines of a sketch.
-enum Cutter: Equatable {
-    case plane(String)
-    case face(body: String, point: SIMD3<Double>, normal: SIMD3<Double>)
-    case sketch(id: UInt64, name: String, curves: [String])
-
-    var title: String {
-        switch self {
-        case .plane(let name): "Plano \(name)"
-        case .face(let body, _, _): "Cara de \(body)"
-        case .sketch(_, let name, let curves):
-            curves.isEmpty ? "Boceto \(name)" : curves.count > 1 ? "\(curves.count) líneas de \(name)" : "Línea de \(name)"
-        }
-    }
-    var symbol: String {
-        switch self {
-        case .plane: "square.3.layers.3d"
-        case .face: "square.fill"
-        case .sketch: "pencil.and.outline"
-        }
-    }
-}
-
-/// A piece of a sweep's path: a curve of a sketch, or an edge of a body.
-enum PathPiece: Equatable {
-    case curve(sketch: UInt64, name: String, id: String)
-    case edge(body: String, point: SIMD3<Double>)
-
-    func same(_ o: PathPiece) -> Bool {
-        switch (self, o) {
-        case let (.curve(a, _, i), .curve(b, _, j)): a == b && i == j
-        case let (.edge(a, p), .edge(b, q)): a == b && simd_distance(p, q) < 0.5
-        default: false
-        }
-    }
-}
-
-/// How a sweep's profile turns along the path.
-enum SweepOrientation: String, CaseIterable, Identifiable {
-    case perpendicular, parallel
-    var id: String { rawValue }
-    var title: String {
-        switch self {
-        case .perpendicular: "Gira con el recorrido"
-        case .parallel: "Sin girar"
-        }
-    }
-}
-
-/// Something a construction plane, axis or point is built from, as tapped.
-enum ConstructRef: Equatable {
-    /// An origin plane (XY, XZ, YZ) or axis (X, Y, Z).
-    case origin(String)
-    case face(point: SIMD3<Double>, normal: SIMD3<Double>)
-    case edge(SIMD3<Double>)
-    case vertex(SIMD3<Double>)
-    /// A construction plane, axis or point already made, by name.
-    case item(name: String, kind: String)
-
-    /// As `construct.plane|axis|point` take it in `refs`.
-    var json: Any {
-        switch self {
-        case .origin(let n): n
-        case .face(let p, _): ["face": [p.x, p.y, p.z]]
-        case .edge(let p): ["edge": [p.x, p.y, p.z]]
-        case .vertex(let p): ["vertex": [p.x, p.y, p.z]]
-        case .item(let n, _): n
-        }
-    }
-
-    var title: String {
-        switch self {
-        case .origin(let n): n.count == 2 ? "Plano \(n)" : "Eje \(n)"
-        case .face: "Cara"
-        case .edge: "Arista"
-        case .vertex: "Punto"
-        case .item(let n, _): n
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .origin(let n): n.count == 2 ? "square.3.layers.3d" : "line.diagonal"
-        case .face: "square.fill"
-        case .edge: "line.diagonal"
-        case .vertex: "smallcircle.filled.circle"
-        case .item(_, let k): k == "plane" ? "square.3.layers.3d" : (k == "axis" ? "line.diagonal" : "smallcircle.filled.circle")
-        }
-    }
-
-    /// A plane a new plane can be offset from: a flat face, an origin or construction plane.
-    var isPlanar: Bool {
-        switch self {
-        case .origin(let n): n.count == 2
-        case .face: true
-        case .item(_, let k): k == "plane"
-        default: false
-        }
-    }
-
-    /// A line a plane can turn about: an edge, an origin or construction axis.
-    var isLine: Bool {
-        switch self {
-        case .origin(let n): n.count == 1
-        case .edge: true
-        case .item(_, let k): k == "axis"
-        default: false
-        }
-    }
-}
-
-/// The value a construction tool asks for with its references.
-enum ConstructValue {
-    case offset, angle, position
-    var title: String {
-        switch self {
-        case .offset: "Desfase"
-        case .angle: "Ángulo"
-        case .position: "Posición en la arista"
-        }
-    }
-}
-
-/// An open tool: its values and what it works on. Building the command from it is pure, so the
-/// same parameters drive the live preview and the final run.
-struct ToolState: Equatable {
-    var kind: ToolKind
-    var distance: Double = 10
-    var angle: Double = 360
-    var radius: Double = 2
-    var thickness: Double = 2
-    var cut = false
-    var flipped = false
-    var symmetric = false
-    /// Extrude: the side walls' draft angle in degrees (positive: the far end is larger).
-    var taper: Double = 0
-    var axis: RevolveAxis = .sketchY
-    var shellDirection: ShellDirection = .inside
-    // Move/Rotate
-    var translate: SIMD3<Double> = .zero
-    var rotation: Double = 0
-    var rotationAxis: WorldAxis = .z
-    // Scale
-    var factor: Double = 1.5
-    /// Off: a factor per axis (X, Y, Z for bodies; the sketch's x and y for a sketch).
-    var scaleUniform = true
-    var scaleFactors: SIMD3<Double> = [1, 1, 1]
-    /// Scale from the world origin (a sketch: its own origin) instead of the object's middle.
-    var scaleAboutOrigin = false
-    // Mirror
-    var mirrorPlane: MirrorPlane = .yz
-    var keepOriginal = true
-    var joinResult = false
-    // Patterns
-    /// Copies besides the original (the engine's count is this plus one).
-    var count: Int = 2
-    /// Direction 1 distance (a gap in Separación mode, the first-to-last span in Total mode).
-    var spacing: Double = 20
-    /// Direction 1 axis for a linear pattern.
-    var patternAxis1: WorldAxis = .x
-    var patternDistanceMode: PatternMeasureMode = .spacing
-    /// Optional second linear direction.
-    var patternSecondDirection = false
-    var patternAxis2: WorldAxis = .y
-    /// Copies besides the original along the second direction.
-    var count2: Int = 1
-    var spacing2: Double = 20
-    var patternDistanceMode2: PatternMeasureMode = .spacing
-    /// Circular pattern: total angle or angle between neighbours, around `patternAxis` through
-    /// `patternCenter`.
-    var patternAngleMode: PatternMeasureMode = .total
-    var patternAxis: WorldAxis = .z
-    /// Direction sign for circular patterns (tapping the active axis arrow flips it).
-    var patternReversed = false
-    /// Orientation of circular copies: Girado turns them, Uniforme keeps them as drawn.
-    var patternOrientation: PatternOrientation = .rotated
-    /// Centre of rotation: world coordinates for solid patterns (the draggable point),
-    /// sketch coordinates [x,y] for sketch patterns.
-    var patternCenter: SIMD3<Double> = .zero
-    /// Optional face/edge reference from earlier builds (kept for command compatibility).
-    var patternCenterRef: PatternCenterRef?
-    /// Join the copies where they touch or overlap (Resultado: Unir) instead of new bodies.
-    var patternJoin = false
-    // Union/subtract/intersect
-    var keepTools = false
-    // Primitives: sizes, and where they stand (on the grid, or on a face of `primitiveBody`).
-    /// Caja: length (x), width (y), height (z).
-    var boxSize: SIMD3<Double> = [20, 20, 20]
-    /// Cylinder, cone and sphere radius; the torus's major radius.
-    var primitiveRadius: Double = 10
-    /// Cone: the top's radius (0 ends in a point).
-    var topRadius: Double = 0
-    var primitiveHeight: Double = 20
-    /// Torus: the tube's radius.
-    var tubeRadius: Double = 3
-    /// The point it stands on, and the way up from there (the face's normal, or +Z).
-    var primitiveBase: SIMD3<Double> = .zero
-    var primitiveUp: SIMD3<Double> = [0, 0, 1]
-    var primitiveBody: String?
-    var primitiveOperation: PrimitiveOperation = .new
-    // Construction
-    var constructRefs: [ConstructRef] = []
-    /// Barrido: the figure, its path, and how it goes along it.
-    var sweepProfile: FeatureSection?
-    var sweepPath: [PathPiece] = []
-    var sweepOrientation: SweepOrientation = .perpendicular
-    /// Degrees the figure turns over the whole path.
-    var sweepTwist: Double = 0
-    /// The figure's size at the end, against its size at the start.
-    var sweepScale: Double = 1
-    /// Recubrir: the figures, in order.
-    var loftSections: [FeatureSection] = []
-    /// Every body when the tool opened: what joining or cutting works on when no face says.
-    var guidedBodies: [String] = []
-    /// Dividir cuerpo: the body. Dividir/reemplazar cara and desfase de arista: the faces.
-    var faceBody: String?
-    var facePicks: [FacePick] = []
-    /// What splits (a plane, a face, sketch lines), or where a replaced face goes.
-    var cutter: Cutter?
-    /// Desfase de arista: the edge (a point on it) and how far into the face.
-    var offsetEdge: SIMD3<Double>?
-    var edgeOffsetDistance: Double = 2
-    /// Desmoldeo: degrees the faces lean.
-    var draftAngle: Double = 3
-    /// Agujero: plain (a diameter) or tapped (a thread such as "M4"); depth 0 goes through.
-    var holeDiameter: Double = 5
-    var holeDepth: Double = 0
-    var holeThread: String = ""
-    /// Rosca: cut into the body (for printing), or only listed.
-    var threadModeled: Bool = true
-    /// Alinear: the faces meet (false) or point the same way (true).
-    var alignFlip: Bool = false
-    /// Alinear: only bring the face into the target's plane (no resting on it, no centring).
-    var alignOnlyPlane: Bool = false
-    /// Alinear: the moving face was chosen by the app (it follows the target), not tapped.
-    var alignAutoFace: Bool = false
-
-    /// The body a guided tool joins or cuts: the one under a face it uses, else all.
-    var guidedTargets: [String] {
-        let faces = (kind == .sweep ? [sweepProfile].compactMap { $0 } : loftSections).compactMap(\.body)
-        return faces.isEmpty ? guidedBodies : Array(Set(faces)).sorted()
-    }
-    var constructOffset: Double = 10
-    var constructAngle: Double = 45
-    /// Along an edge, 0…1.
-    var constructPosition: Double = 0.5
-
-    /// The value the references call for: an offset from one plane, an angle about a line, a
-    /// place along one edge; nil when they fix it alone (a midplane, three points…).
-    var constructValue: ConstructValue? {
-        let r = constructRefs
-        switch kind {
-        case .constructPlane:
-            if r.count == 1, r[0].isPlanar { return .offset }
-            if r.count == 1, r[0].isLine { return .angle }
-            if r.count == 2, r.contains(where: \.isLine), r.contains(where: \.isPlanar) { return .angle }
-            return nil
-        case .constructPoint:
-            if r.count == 1, case .edge = r[0] { return .position }
-            return nil
-        default: return nil
-        }
-    }
-
-    /// Which way the primitive grows from its base: out of the face, or into it when it cuts.
-    var primitiveGrowth: SIMD3<Double> {
-        let up = simd_normalize(primitiveUp)
-        return primitiveOperation == .cut && primitiveBody != nil ? -up : up
-    }
-
-    /// Which of the box's sizes (0 length, 1 width, 2 height) runs up from its base: its arrow
-    /// drags that one.
-    var boxUpAxis: Int {
-        let u = simd_abs(primitiveUp)
-        return u.x >= u.y && u.x >= u.z ? 0 : (u.y >= u.z ? 1 : 2)
-    }
-
-    /// The size along `up` of the primitive, so it stands on its base instead of sinking in.
-    private var primitiveRise: Double {
-        switch kind {
-        case .box:
-            let u = simd_normalize(primitiveUp)
-            return abs(u.x) * boxSize.x + abs(u.y) * boxSize.y + abs(u.z) * boxSize.z
-        case .sphere: return 2 * primitiveRadius
-        case .torus: return 2 * tubeRadius
-        default: return primitiveHeight
-        }
-    }
-
-    /// The sketch curves/points a sketch pattern works on: the picked sketch selection, or the
-    /// curves of the picked profile/sketch in the main selection.
-    static func sketchPatternEntities(selection: [Selection], target: SketchLayer?, sketchEntities: [String]) -> [String] {
-        var ids = sketchEntities
-        if ids.isEmpty, let target {
-            let fromProfiles = selection.compactMap { s -> [String]? in
-                if case .profile(_, _, _, let curves) = s { return curves }
-                return nil
-            }.flatMap { $0 }
-            if !fromProfiles.isEmpty {
-                ids = fromProfiles
-            } else if selection.contains(where: { s in
-                if case .sketch(let id, _) = s { return id == target.id }
-                return false
-            }) {
-                ids = target.curves
-            }
-        }
-        var seen = Set<String>()
-        return ids.filter { seen.insert($0).inserted }
-    }
-
-    /// The total angular span (or spacing) for circular patterns and the step between copies.
-    private func circularStep() -> Result<Double, ToolProblem> {
-        guard count >= 1 else { return .failure(.value("Hace falta 1 copia o más.")) }
-        guard angle > 0, angle <= 360 else { return .failure(.value("El ángulo va de 0 a 360°.")) }
-        let step: Double
-        if patternAngleMode == .spacing {
-            let total = angle * Double(count)
-            // At exactly 360° the last copy lands on the original.
-            guard total < 360 - 1e-6 else {
-                return .failure(.value("Con ese ángulo entre copias y esa cantidad, la última copia llega a 360° o más."))
-            }
-            step = angle
-        } else {
-            let full = abs(angle - 360) < 1e-6
-            step = full ? angle / Double(count + 1) : angle / Double(count)
-        }
-        return .success(patternReversed ? -step : step)
-    }
-
-    /// Uniform solid circular pattern: copies moved around the centre without turning, one
-    /// `solid.move` copy command per instance. `anchor` is the selected bodies' centre.
-    func uniformCircularCommands(bodies: [String], anchor: SIMD3<Double>) -> Result<[(String, [String: Any])], ToolProblem> {
-        guard !bodies.isEmpty else { return .failure(.pick("Selecciona un cuerpo.")) }
-        guard case .success(let step) = circularStep() else { return .failure(circularStepFailure()) }
-        let axis = patternAxis.vector
-        let a = simd_normalize(SIMD3<Double>(axis[0], axis[1], axis[2]))
-        let rel = anchor - patternCenter
-        var out: [(String, [String: Any])] = []
-        for i in 1...count {
-            let q = simd_quatd(angle: step * Double(i) * .pi / 180, axis: a)
-            let delta = q.act(rel) - rel
-            out.append(("solid.move", ["bodies": bodies,
-                                       "translate": [delta.x, delta.y, delta.z],
-                                       "copy": true]))
-        }
-        return .success(out)
-    }
-
-    private func circularStepFailure() -> ToolProblem {
-        if case .failure(let p) = circularStep() { return p }
-        return .value("No se pudo calcular el ángulo.")
-    }
-
-    /// Uniform sketch circular pattern: copies translated around the centre without turning.
-    func uniformSketchCommands(selection: [Selection], target: SketchLayer?,
-                               sketchEntities: [String], anchor: SIMD2<Double>) -> Result<[(String, [String: Any])], ToolProblem> {
-        guard let target else { return .failure(.pick("Selecciona un objeto de un boceto.")) }
-        let ids = Self.sketchPatternEntities(selection: selection, target: target, sketchEntities: sketchEntities)
-        guard !ids.isEmpty else { return .failure(.pick("Selecciona un círculo, una línea u otro objeto del boceto.")) }
-        guard case .success(let step) = circularStep() else { return .failure(circularStepFailure()) }
-        let center = SIMD2<Double>(patternCenter.x, patternCenter.y)
-        let rel = anchor - center
-        var out: [(String, [String: Any])] = []
-        for i in 1...count {
-            let a = step * Double(i) * .pi / 180
-            let rotated = SIMD2<Double>(rel.x * cos(a) - rel.y * sin(a), rel.x * sin(a) + rel.y * cos(a))
-            let delta = rotated - rel
-            out.append(("sketch.move", ["sketch": target.id, "entities": ids,
-                                        "translate": [delta.x, delta.y], "copy": true]))
-        }
-        return .success(out)
-    }
-
-    /// The command and its parameters for the current selection, or why it can't run yet.
-    func command(selection: [Selection], target: SketchLayer?, bodies: [String] = [],
-                 centre: SIMD3<Double>? = nil, onlyBody: String? = nil,
-                 sketchEntities: [String] = []) -> Result<(String, [String: Any]), ToolProblem> {
-        let faces = selection.compactMap { s -> [Double]? in
-            if case .face(_, _, let p, _) = s { return [p.x, p.y, p.z] }
-            return nil
-        }
-        let edges = selection.compactMap { s -> [Double]? in
-            if case .edge(_, let p) = s { return [p.x, p.y, p.z] }
-            return nil
-        }
-        /// The body every picked face or edge is on, when they share one: named, so a point on
-        /// an edge two bodies share (or a hidden body under it) is not refused or misread.
-        let pickedBody: String? = {
-            let owners = Set(selection.compactMap { s -> String? in
-                switch s {
-                case .face(let b, _, _, _), .edge(let b, _): b
-                default: nil
-                }
-            })
-            return owners.count == 1 ? owners.first : nil
-        }()
-        var p: [String: Any] = [:]
-        switch kind {
-        case .extrude:
-            guard distance > 0 else { return .failure(.value("La distancia tiene que ser mayor que 0.")) }
-            p["distance"] = distance
-            if !faces.isEmpty {
-                // Push/pull: extrude the picked planar faces themselves, into the body they are
-                // on, so the body grows (or, cutting, shrinks) instead of a new one appearing.
-                if faces.count == 1 { p["face"] = faces[0] } else { p["faces"] = faces }
-                let owners = selection.compactMap { s -> String? in
-                    if case .face(let b, _, _, _) = s { return b }
-                    return nil
-                }
-                if let body = owners.first {
-                    p["face_body"] = body
-                    p["targets"] = Array(Set(owners))
-                }
-                p["operation"] = cut ? "cut" : "join"
-            } else if let target {
-                guard target.profiles > 0 else { return .failure(.pick("«\(target.name)» no tiene una figura cerrada.")) }
-                p["sketch"] = target.id
-                if let regions = Self.regions(selection, of: target) { p["profiles"] = regions }
-                // From a sketch: a new body of its own unless cutting into an existing one.
-                p["operation"] = cut ? "cut" : "new"
-            } else {
-                return .failure(.pick("Selecciona \(kind.needs)."))
-            }
-            if symmetric { p["direction"] = "symmetric" } else if flipped { p["direction"] = "negative" }
-            if abs(taper) >= 0.01 {
-                guard abs(taper) < 89 else { return .failure(.value("El ángulo tiene que estar entre −89° y 89°.")) }
-                p["taper"] = "\(taper)deg"
-            }
-        case .revolve:
-            guard let target else { return .failure(.pick("Selecciona \(kind.needs).")) }
-            guard target.profiles > 0 else { return .failure(.pick("«\(target.name)» no tiene una figura cerrada.")) }
-            guard angle > 0, angle <= 360 else { return .failure(.value("El ángulo va de 0 a 360°.")) }
-            p["sketch"] = target.id
-            if let regions = Self.regions(selection, of: target) { p["profiles"] = regions }
-            if axis == .pickedEdge {
-                guard let e = edges.first else { return .failure(.pick("Toca una arista recta para usarla de eje.")) }
-                p["axis"] = ["edge": e]
-            } else {
-                p["axis"] = axis.rawValue
-            }
-            p["angle"] = "\(angle) deg"
-            if symmetric { p["direction"] = "symmetric" }
-            // A new body unless cutting into an existing one; explicit so it does not
-            // depend on the engine's default operation.
-            p["operation"] = cut ? "cut" : "new"
-        case .fillet:
-            guard !edges.isEmpty else { return .failure(.pick("Selecciona \(kind.needs).")) }
-            guard radius > 0 else { return .failure(.value("El radio tiene que ser mayor que 0.")) }
-            p["edges"] = edges
-            p["radius"] = radius
-            if let pickedBody { p["body"] = pickedBody }
-        case .chamfer:
-            guard !edges.isEmpty else { return .failure(.pick("Selecciona \(kind.needs).")) }
-            guard distance > 0 else { return .failure(.value("La distancia tiene que ser mayor que 0.")) }
-            p["edges"] = edges
-            p["distance"] = distance
-            if let pickedBody { p["body"] = pickedBody }
-        case .shell:
-            guard thickness > 0 else { return .failure(.value("El espesor tiene que ser mayor que 0.")) }
-            p["faces"] = faces
-            p["thickness"] = thickness
-            p["direction"] = shellDirection.rawValue
-            if let pickedBody {
-                p["body"] = pickedBody
-            } else if faces.isEmpty {
-                // No face to open: a closed hollow body, the one picked or the only one.
-                guard let body = bodies.count == 1 ? bodies[0] : onlyBody else {
-                    return .failure(.pick("Toca las caras que quieres abrir, o selecciona el cuerpo que vaciar."))
-                }
-                p["body"] = body
-            }
-        case .offsetFace:
-            guard !faces.isEmpty else { return .failure(.pick("Selecciona \(kind.needs).")) }
-            p["faces"] = faces
-            p["distance"] = distance * (flipped ? -1 : 1)
-            if let pickedBody { p["body"] = pickedBody }
-        case .rotate:
-            // A picked sketch turns with its plane; otherwise the picked bodies turn.
-            if let id = selection.compactMap(\.sketchID).first {
-                guard let layer = target, layer.id == id else { return .failure(.pick("No encuentro el boceto seleccionado.")) }
-                guard let turned = Self.turned(layer, by: rotation, about: rotationAxis) else {
-                    return .failure(.value("Escribe un ángulo o arrastra el anillo."))
-                }
-                return .success(("sketch.redefine", ["sketch": id, "plane": turned.commandValue, "flip": false]))
-            }
-            guard !bodies.isEmpty else { return .failure(.pick("Selecciona \(kind.needs).")) }
-            guard rotation != 0 else { return .failure(.value("Escribe un ángulo o arrastra el anillo.")) }
-            p["bodies"] = bodies
-            p["translate"] = [0, 0, 0]
-            p["angle"] = "\(rotation) deg"
-            p["axis"] = rotationAxis.vector
-            if let centre { p["origin"] = [centre.x, centre.y, centre.z] }
-        case .scale where selection.first?.sketchID != nil:
-            guard let layer = target, layer.id == selection.first?.sketchID else { return .failure(.pick("No encuentro el boceto seleccionado.")) }
-            guard !layer.curves.isEmpty else { return .failure(.pick("El boceto no tiene curvas que escalar.")) }
-            let c = scaleAboutOrigin ? SIMD2<Double>(0, 0) : layer.plane.local(Self.centre(of: layer))
-            p["sketch"] = layer.id
-            p["entities"] = layer.curves
-            p["center"] = [c.x, c.y]
-            if scaleUniform {
-                guard factor > 0, factor != 1 else { return .failure(.value("El factor tiene que ser mayor que 0 y distinto de 1.")) }
-                p["factor"] = factor
-            } else {
-                guard scaleFactors.x > 0, scaleFactors.y > 0, scaleFactors.x != 1 || scaleFactors.y != 1 else {
-                    return .failure(.value("Cada factor tiene que ser mayor que 0, y alguno distinto de 1."))
-                }
-                p["scale_x"] = scaleFactors.x
-                p["scale_y"] = scaleFactors.y
-            }
-            return .success(("sketch.transform", p))
-        case .sketchPatternLinear, .sketchPatternCircular:
-            guard let target else { return .failure(.pick("Selecciona un objeto de un boceto.")) }
-            let ids = Self.sketchPatternEntities(selection: selection, target: target, sketchEntities: sketchEntities)
-            guard !ids.isEmpty else { return .failure(.pick("Selecciona un círculo, una línea u otro objeto del boceto.")) }
-            p["sketch"] = target.id
-            p["entities"] = ids
-            let axis2D: (WorldAxis) -> [Double] = { axis in
-                switch axis {
-                case .x: [1, 0]
-                case .y: [0, 1]
-                case .z: [0, 1]
-                }
-            }
-            if kind == .sketchPatternLinear {
-                guard count >= 1, spacing > 0 else { return .failure(.value("Hace falta 1 copia o más y una distancia mayor que 0.")) }
-                p["count"] = count + 1
-                p["dir"] = axis2D(patternAxis1)
-                if patternDistanceMode == .total {
-                    p["distance1"] = "count_extent"
-                    p["extent1"] = spacing
-                } else {
-                    p["spacing"] = spacing
-                }
-                if patternSecondDirection {
-                    guard count2 >= 1, spacing2 > 0 else { return .failure(.value("La segunda dirección necesita 1 copia o más y una distancia mayor que 0.")) }
-                    p["dir2"] = axis2D(patternAxis2)
-                    p["count2"] = count2 + 1
-                    if patternDistanceMode2 == .total {
-                        p["distance2"] = "count_extent"
-                        p["extent2"] = spacing2
-                    } else {
-                        p["spacing2"] = spacing2
-                    }
-                }
-            } else {
-                guard count >= 1 else { return .failure(.value("Hace falta 1 copia o más.")) }
-                guard angle > 0, angle <= 360 else { return .failure(.value("El ángulo va de 0 a 360°.")) }
-                p["center"] = [patternCenter.x, patternCenter.y]
-                p["count"] = count + 1
-                if patternReversed { p["reversed"] = true }
-                if patternAngleMode == .spacing {
-                    let total = angle * Double(count)
-                    // A span of exactly 360° is read as a full turn shared among all, so the
-                    // last copy on the original (or past it) is refused.
-                    guard total < 360 - 1e-6 else {
-                        return .failure(.value("Con ese ángulo entre copias y esa cantidad, la última copia llega a 360° o más."))
-                    }
-                    p["angle"] = "\(total) deg"
-                } else {
-                    p["angle"] = "\(angle) deg"
-                }
-            }
-        case .move, .scale, .mirror, .patternLinear, .patternCircular:
-            guard !bodies.isEmpty else { return .failure(.pick("Selecciona \(kind.needs).")) }
-            p["bodies"] = bodies
-            let origin = scaleAboutOrigin && kind == .scale ? [0.0, 0, 0] : centre.map { [$0.x, $0.y, $0.z] }
-            switch kind {
-            case .move:
-                guard translate != .zero || rotation != 0 else { return .failure(.value("Escribe un desplazamiento o un giro.")) }
-                p["translate"] = [translate.x, translate.y, translate.z]
-                if rotation != 0 {
-                    p["angle"] = "\(rotation) deg"
-                    p["axis"] = rotationAxis.vector
-                    if let origin { p["origin"] = origin } // turn about the body's own centre
-                }
-            case .scale:
-                if scaleUniform {
-                    guard factor > 0, factor != 1 else { return .failure(.value("El factor tiene que ser mayor que 0 y distinto de 1.")) }
-                    p["factor"] = factor
-                } else {
-                    let f = scaleFactors
-                    guard f.x > 0, f.y > 0, f.z > 0, f != [1, 1, 1] else {
-                        return .failure(.value("Cada factor tiene que ser mayor que 0, y alguno distinto de 1."))
-                    }
-                    p["factors"] = [f.x, f.y, f.z]
-                }
-                if let origin { p["origin"] = origin }
-            case .mirror:
-                p["plane"] = mirrorPlane.rawValue
-                if joinResult { p["combine"] = true }
-            case .patternLinear:
-                guard count >= 1, spacing > 0 else { return .failure(.value("Hace falta 1 copia o más y una distancia mayor que 0.")) }
-                p["dir1"] = patternAxis1.vector
-                // The engine's count includes the original; the field counts the copies.
-                p["count1"] = count + 1
-                if patternDistanceMode == .total {
-                    p["distance1"] = "count_extent"
-                    p["extent1"] = spacing
-                } else {
-                    p["spacing1"] = spacing
-                }
-                if patternSecondDirection {
-                    guard count2 >= 1, spacing2 > 0 else { return .failure(.value("La segunda dirección necesita 1 copia o más y una distancia mayor que 0.")) }
-                    p["dir2"] = patternAxis2.vector
-                    p["count2"] = count2 + 1
-                    if patternDistanceMode2 == .total {
-                        p["distance2"] = "count_extent"
-                        p["extent2"] = spacing2
-                    } else {
-                        p["spacing2"] = spacing2
-                    }
-                }
-                if patternJoin { p["join"] = true }
-            case .patternCircular:
-                guard count >= 1 else { return .failure(.value("Hace falta 1 copia o más.")) }
-                guard angle > 0, angle <= 360 else { return .failure(.value("El ángulo va de 0 a 360°.")) }
-                if let ref = patternCenterRef {
-                    switch ref.kind {
-                    case .face: p["axis"] = ["face": ref.point, "body": ref.body]
-                    case .edge: p["axis"] = ["edge": ref.point]
-                    }
-                } else {
-                    p["axis"] = ["origin": [patternCenter.x, patternCenter.y, patternCenter.z],
-                                 "dir": patternAxis.vector]
-                }
-                if patternReversed { p["reversed"] = true }
-                p["count"] = count + 1
-                if patternAngleMode == .spacing {
-                    // The engine takes the total span from the original to the last copy;
-                    // `count` is the number of gaps after the original.
-                    let total = angle * Double(count)
-                    // A span of exactly 360° is read as a full turn shared among all, so the
-                    // last copy on the original (or past it) is refused.
-                    guard total < 360 - 1e-6 else {
-                        return .failure(.value("Con ese ángulo entre copias y esa cantidad, la última copia llega a 360° o más."))
-                    }
-                    p["angle"] = "\(total) deg"
-                } else {
-                    p["angle"] = "\(angle) deg"
-                }
-                if patternJoin { p["join"] = true }
-            default:
-                break
-            }
-        case .union, .subtract, .intersect:
-            guard bodies.count >= 2 else { return .failure(.pick("Selecciona \(kind.needs).")) }
-            p["target"] = bodies[0]
-            p["tools"] = Array(bodies.dropFirst())
-            p["operation"] = kind == .union ? "join" : (kind == .subtract ? "cut" : "intersect")
-            if keepTools { p["keep_tools"] = true }
-        case .box, .cylinder, .sphere, .cone, .torus:
-            let up = primitiveGrowth
-            let b = primitiveBase
-            let mid = b + up * (primitiveRise / 2)
-            func xyz(_ v: SIMD3<Double>) -> [Double] { [v.x, v.y, v.z].map { ($0 * 1000).rounded() / 1000 } }
-            switch kind {
-            case .box:
-                guard boxSize.min() > 0 else { return .failure(.value("Las medidas tienen que ser mayores que 0.")) }
-                p["length"] = boxSize.x
-                p["width"] = boxSize.y
-                p["height"] = boxSize.z
-                p["center"] = xyz(mid)
-            case .cylinder, .cone:
-                guard primitiveRadius > 0, primitiveHeight > 0 else { return .failure(.value("El radio y la altura tienen que ser mayores que 0.")) }
-                p["radius"] = primitiveRadius
-                p["height"] = primitiveHeight
-                p["base"] = xyz(b)
-                // Not rounded: on a slanted face a tall cylinder would lean.
-                p["axis"] = [up.x, up.y, up.z]
-                if kind == .cone {
-                    guard topRadius >= 0 else { return .failure(.value("El radio de arriba no puede ser negativo.")) }
-                    if topRadius > 0 { p["top_radius"] = topRadius }
-                }
-            case .sphere:
-                guard primitiveRadius > 0 else { return .failure(.value("El radio tiene que ser mayor que 0.")) }
-                p["radius"] = primitiveRadius
-                p["center"] = xyz(mid)
-            default:
-                guard primitiveRadius > 0, tubeRadius > 0 else { return .failure(.value("Los radios tienen que ser mayores que 0.")) }
-                guard tubeRadius < primitiveRadius else { return .failure(.value("El tubo tiene que ser más fino que el radio del anillo.")) }
-                p["major"] = primitiveRadius
-                p["minor"] = tubeRadius
-                p["center"] = xyz(mid)
-            }
-            if primitiveOperation == .new || primitiveBody == nil {
-                p["operation"] = "new"
-            } else {
-                p["operation"] = primitiveOperation.rawValue
-                p["targets"] = [primitiveBody!]
-            }
-        case .sweep:
-            guard let profile = sweepProfile else { return .failure(.pick("Toca una figura cerrada de un boceto, o una cara plana.")) }
-            guard !sweepPath.isEmpty else { return .failure(.pick("Ahora toca las líneas o aristas del recorrido, en orden.")) }
-            switch profile {
-            case .region(let id, _, let index, _):
-                p["sketch"] = id
-                p["profiles"] = [index]
-            case .face(let at, _, let body):
-                p["face"] = [at.x, at.y, at.z]
-                p["face_body"] = body
-            }
-            let edges = sweepPath.compactMap { piece -> (String, SIMD3<Double>)? in
-                if case .edge(let b, let at) = piece { return (b, at) }
-                return nil
-            }
-            if edges.count == sweepPath.count {
-                guard Set(edges.map(\.0)).count == 1 else { return .failure(.pick("Las aristas del recorrido tienen que ser de un mismo cuerpo.")) }
-                p["path_body"] = edges[0].0
-                p["path_edges"] = edges.map { [$0.1.x, $0.1.y, $0.1.z] }
-            } else {
-                guard edges.isEmpty else { return .failure(.pick("El recorrido es de líneas de boceto o de aristas, no de las dos.")) }
-                var first: UInt64?
-                p["path"] = sweepPath.compactMap { piece -> [String: Any]? in
-                    guard case .curve(let sketch, _, let id) = piece else { return nil }
-                    if first == nil { first = sketch }
-                    return ["sketch": sketch, "curve": id]
-                }
-                p["path_sketch"] = first
-            }
-            if sweepOrientation == .parallel { p["orientation"] = "parallel" }
-            if abs(sweepTwist) >= 0.01 {
-                guard abs(sweepTwist) <= 1440 else { return .failure(.value("El giro va hasta 4 vueltas (1440°).")) }
-                p["twist"] = "\(sweepTwist)deg"
-            }
-            if abs(sweepScale - 1) >= 0.0001 {
-                guard sweepScale >= 0.01, sweepScale <= 100 else { return .failure(.value("La escala final va de 0,01 a 100.")) }
-                p["scale"] = sweepScale
-            }
-            guidedOperation(&p)
-        case .loft:
-            guard loftSections.count >= 2 else {
-                return .failure(.pick(loftSections.isEmpty ? "Toca la primera figura cerrada o cara plana." : "Toca la siguiente figura o cara."))
-            }
-            p["sections"] = loftSections.map { section -> [String: Any] in
-                switch section {
-                case .region(let id, _, let index, _): ["sketch": id, "profiles": [index]]
-                case .face(let at, _, let body): ["face": [at.x, at.y, at.z], "body": body]
-                }
-            }
-            guidedOperation(&p)
-        case .splitBody:
-            guard let body = faceBody else { return .failure(.pick("Toca el cuerpo que quieres dividir.")) }
-            guard let cutter else { return .failure(.pick("Ahora toca un plano, una cara o una línea de boceto que lo corte.")) }
-            p["body"] = body
-            switch cutter {
-            case .plane(let name): p["plane"] = name
-            case .face(let b, let at, _): p["tool"] = ["body": b, "point": [at.x, at.y, at.z]]
-            case .sketch(let id, _, let curves):
-                p["sketch"] = id
-                if !curves.isEmpty { p["curves"] = curves }
-            }
-        case .splitFace:
-            guard let first = facePicks.first else { return .failure(.pick("Toca las caras que quieres dividir.")) }
-            guard facePicks.allSatisfy({ $0.body == first.body }) else { return .failure(.pick("Las caras tienen que ser de un mismo cuerpo.")) }
-            guard let cutter else { return .failure(.pick("Ahora toca un plano, una cara de otro cuerpo o una línea de boceto.")) }
-            p["faces"] = facePicks.map { [$0.point.x, $0.point.y, $0.point.z] }
-            p["body"] = first.body
-            switch cutter {
-            case .plane(let name): p["plane"] = name
-            case .face(let b, let at, _): p["tool"] = ["body": b, "point": [at.x, at.y, at.z]]
-            case .sketch(let id, _, _): p["sketch"] = id
-            }
-        case .replaceFace:
-            guard let first = facePicks.first else { return .failure(.pick("Toca la cara plana que quieres reemplazar.")) }
-            guard let cutter else { return .failure(.pick("Ahora toca la cara paralela o el plano donde llevarla.")) }
-            p["faces"] = facePicks.map { [$0.point.x, $0.point.y, $0.point.z] }
-            p["body"] = first.body
-            switch cutter {
-            case .plane(let name): p["target"] = name
-            case .face(_, let at, _): p["target_face"] = [at.x, at.y, at.z]
-            case .sketch: return .failure(.pick("El destino es un plano o una cara, no un boceto."))
-            }
-        case .edgeOffset:
-            guard let face = facePicks.first else { return .failure(.pick("Toca la cara sobre la que va la línea.")) }
-            guard let edge = offsetEdge else { return .failure(.pick("Ahora toca una arista de esa cara.")) }
-            guard edgeOffsetDistance > 0 else { return .failure(.value("La distancia tiene que ser mayor que 0.")) }
-            p["face"] = [face.point.x, face.point.y, face.point.z]
-            p["body"] = face.body
-            p["from"] = ["edge": [edge.x, edge.y, edge.z], "body": face.body]
-            p["distance"] = edgeOffsetDistance
-        case .align:
-            guard let face = facePicks.first else { return .failure(.pick("Toca una cara del cuerpo que quieres mover.")) }
-            guard let cutter else { return .failure(.pick("Ahora toca la cara donde va, o elige un plano.")) }
-            p["bodies"] = [face.body]
-            let from = [face.point.x, face.point.y, face.point.z]
-            switch cutter {
-            case .plane(let name):
-                p["from_face"] = from
-                p["to_plane"] = name
-            case .face(let b, let at, _):
-                guard b != face.body else { return .failure(.pick("La cara de destino tiene que ser de otro cuerpo."))}
-                let to = [at.x, at.y, at.z]
-                if alignOnlyPlane {
-                    p["from_face"] = from
-                    p["to_face"] = to
-                } else {
-                    // Face centre onto face centre: the faces touch, facing each other, centred.
-                    p["from"] = ["snap": "face_center", "at": from] as [String: Any]
-                    p["to"] = ["snap": "face_center", "at": to] as [String: Any]
-                }
-            case .sketch: return .failure(.pick("El destino es una cara o un plano."))
-            }
-            if alignFlip { p["flip"] = true }
-        case .draft:
-            guard let first = facePicks.first else { return .failure(.pick("Toca las caras que se inclinan.")) }
-            guard facePicks.allSatisfy({ $0.body == first.body }) else { return .failure(.pick("Las caras tienen que ser de un mismo cuerpo.")) }
-            p["faces"] = facePicks.map { [$0.point.x, $0.point.y, $0.point.z] }
-            p["body"] = first.body
-            p["angle"] = "\(draftAngle)deg"
-            switch cutter {
-            case .plane(let name)?: p["neutral"] = name
-            case .face(_, let at, let n)?: p["neutral"] = ["origin": [at.x, at.y, at.z], "normal": [n.x, n.y, n.z]]
-            default: p["neutral"] = "XY"
-            }
-        case .hole:
-            guard let face = facePicks.first else { return .failure(.pick("Toca el punto de una cara donde va el agujero.")) }
-            p["position"] = [face.point.x, face.point.y, face.point.z]
-            p["targets"] = [face.body]
-            if holeThread.isEmpty { p["diameter"] = holeDiameter } else { p["thread"] = holeThread }
-            if holeDepth > 0 { p["depth"] = holeDepth }
-        case .thread:
-            guard !facePicks.isEmpty else { return .failure(.pick("Toca una cara redonda: un eje o un agujero.")) }
-            p["faces"] = facePicks.map { ["body": $0.body, "point": [$0.point.x, $0.point.y, $0.point.z]] }
-            if threadModeled { p["modeled"] = true }
-        case .constructPlane, .constructAxis, .constructPoint:
-            guard !constructRefs.isEmpty else { return .failure(.pick("Toca \(kind.needs).")) }
-            p["refs"] = constructRefs.map(\.json)
-            switch constructValue {
-            case .offset?: p["with"] = ["offset": constructOffset]
-            case .angle?: p["with"] = ["angle": "\(constructAngle)deg"]
-            case .position?:
-                guard constructPosition >= 0, constructPosition <= 1 else { return .failure(.value("La posición va de 0 a 1.")) }
-                p["with"] = ["t": constructPosition]
-            case nil: break
-            }
-        }
-        return .success((kind.command, p))
-    }
-
-    /// Cuerpo nuevo, or joined to / cut from the bodies it works on.
-    private func guidedOperation(_ p: inout [String: Any]) {
-        let targets = guidedTargets
-        if primitiveOperation == .new || targets.isEmpty {
-            p["operation"] = "new"
-        } else {
-            p["operation"] = primitiveOperation.rawValue
-            p["targets"] = targets
-        }
-    }
-
-    /// The picked regions of `target`, as the extrude and revolve `profiles` parameter, by
-    /// index; nil for none picked, which means the whole sketch. By index, not by curves: where
-    /// a circle overlaps a rectangle, three regions are all made of pieces of the same two
-    /// curves, and naming the curves would not say which one.
-    static func regions(_ selection: [Selection], of target: SketchLayer) -> [Int]? {
-        let picked = selection.compactMap { s -> Int? in
-            if case .profile(let id, _, let index, _) = s, id == target.id { return index }
-            return nil
-        }
-        return picked.isEmpty ? nil : picked
-    }
-
-    /// The value the 3D arrow drags, if this tool has one.
-    var draggedValue: Double? {
-        switch kind {
-        // Signed: below zero is the other way (Invertida).
-        case .extrude, .offsetFace: flipped ? -distance : distance
-        // Signed along the edge arrow: in (negative) rounds, out (positive) chamfers.
-        case .chamfer: distance
-        case .fillet: -radius
-        case .shell: thickness
-        case .scale: factor
-        case .patternLinear: spacing
-        case .box: boxSize[boxUpAxis]
-        case .cylinder, .cone: primitiveHeight
-        case .sphere: primitiveRadius
-        case .constructPlane where constructValue == .offset: constructOffset
-        default: nil
-        }
-    }
-
-    /// Extrude and Offset Face take a signed distance: a negative one goes the other way.
-    /// Symmetric extrusions stay symmetric and only take its size.
-    var signedDistance: Double {
-        get { flipped && !symmetric ? -distance : distance }
-        set { setSignedDistance(newValue) }
-    }
-
-    mutating func setSignedDistance(_ v: Double) {
-        let size = max(0.01, abs(v))
-        if !symmetric { flipped = v < 0 }
-        distance = size
-    }
-
-    /// The middle of a sketch's drawn curves in the world: what Girar turns a sketch about.
-    static func centre(of layer: SketchLayer) -> SIMD3<Double> {
-        guard !layer.segments.isEmpty else { return layer.plane.origin }
-        // Curves off the plane (projected onto a body) keep their own height in it.
-        let plane = layer.plane, n = plane.normal
-        let pts = layer.segments.map { SIMD3<Double>($0) }
-        let heights = pts.map { simd_dot($0 - plane.origin, n) }
-        return plane.world(EngineStore.boxCentre(pts.map(plane.local))) + n * ((heights.min()! + heights.max()!) / 2)
-    }
-
-    /// A sketch's plane turned by `degrees` about a world axis through the sketch's middle; nil
-    /// for no turn. The curves keep their place in the plane, so they turn with it.
-    static func turned(_ layer: SketchLayer, by degrees: Double, about axis: WorldAxis) -> SketchPlane? {
-        guard abs(degrees) > 1e-9 else { return nil }
-        let a = SIMD3<Double>(axis.vector[0], axis.vector[1], axis.vector[2])
-        let q = simd_quatd(angle: degrees * .pi / 180, axis: a)
-        let c = centre(of: layer)
-        let pl = layer.plane
-        return SketchPlane(origin: c + q.act(pl.origin - c), xDir: simd_normalize(q.act(pl.xDir)),
-                           yDir: simd_normalize(q.act(pl.yDir)), standardName: nil)
-    }
-
-    mutating func setDraggedValue(_ v: Double) {
-        if kind == .fillet || kind == .chamfer {
-            // Crossing zero switches between Redondear and Chaflán.
-            let r = (v * 10).rounded() / 10
-            if r < 0 {
-                kind = .fillet
-                radius = -r
-            } else if r > 0 {
-                kind = .chamfer
-                distance = r
-            }
-            return
-        }
-        if kind == .extrude || kind == .offsetFace {
-            setSignedDistance((v * 10).rounded() / 10)
-            return
-        }
-        if kind == .constructPlane {
-            // Signed: below the plane is the other side.
-            constructOffset = (v * 10).rounded() / 10
-            return
-        }
-        if kind.isPrimitive {
-            let r = max(0.1, (v * 10).rounded() / 10)
-            switch kind {
-            case .box: boxSize[boxUpAxis] = r
-            case .sphere: primitiveRadius = r
-            default: primitiveHeight = r
-            }
-            return
-        }
-        let v = max(0.01, (v * 10).rounded() / 10)
-        switch kind {
-        case .chamfer: distance = v
-        case .fillet: radius = v
-        case .shell: thickness = v
-        case .scale: factor = v
-        case .patternLinear: spacing = v
-        default: break
-        }
-    }
-}
-
-enum ToolProblem: Error, Equatable {
-    /// Something still has to be selected.
-    case pick(String)
-    /// A value is out of range.
-    case value(String)
-
-    var message: String {
-        switch self {
-        case .pick(let m), .value(let m): m
-        }
-    }
-}
-
-
-/// An operation on the curves picked in a sketch, with its values.
-struct SketchOp: Equatable {
-    enum Kind: String, CaseIterable, Identifiable {
-        case move, copy, rotate, scale, mirror, offset
-        var id: String { rawValue }
-        var title: String {
-            switch self {
-            case .move: "Mover"
-            case .copy: "Copiar"
-            case .rotate: "Girar en el plano"
-            case .scale: "Escalar"
-            case .mirror: "Simetría"
-            case .offset: "Desfase"
-            }
-        }
-        var symbol: String {
-            switch self {
-            case .move: "arrow.up.and.down.and.arrow.left.and.right"
-            case .copy: "doc.on.doc"
-            case .rotate: "rotate.right"
-            case .scale: "arrow.up.left.and.arrow.down.right"
-            case .mirror: "arrow.left.and.right.righttriangle.left.righttriangle.right"
-            case .offset: "square.on.square.dashed"
-            }
-        }
-    }
-    var kind: Kind
-    var dx: Double = 10
-    var dy: Double = 0
-    var angle: Double = 90
-    var factor: Double = 2
-    /// `x` or `y`: the sketch axis to mirror across.
-    var mirrorAxis = "y"
-    var distance: Double = 2
-    var flipped = false
-}
-
-
-/// The views the gizmo offers: looking along an axis, or the default three-quarter view.
-enum StandardView: Equatable {
-    case top, bottom, front, back, right, left, iso
-    /// Looking from a direction (from the target toward the eye): the cube's edges and corners.
-    case direction(SIMD3<Double>)
-
-    var title: String {
-        switch self {
-        case .top: "Superior"
-        case .bottom: "Inferior"
-        case .front: "Frontal"
-        case .back: "Posterior"
-        case .right: "Derecha"
-        case .left: "Izquierda"
-        case .iso: "Isométrica"
-        case .direction: "Diagonal"
-        }
-    }
-}
-
-
 /// A body in the elements list.
 struct BodyEntry: Identifiable, Equatable {
     let name: String
@@ -6470,1067 +4669,6 @@ struct BodyEntry: Identifiable, Equatable {
     var id: String { name }
 }
 
-
-// MARK: - Export
-
-/// What Export can write. All go through the engine's `file.export`; the extension picks the writer.
-enum ExportFormat: String, CaseIterable, Identifiable {
-    case stl, threeMF = "3mf", obj, step, iges = "igs", glb, usdz
-
-    var id: String { rawValue }
-    var fileExtension: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .stl: "STL"
-        case .threeMF: "3MF"
-        case .obj: "OBJ"
-        case .step: "STEP"
-        case .iges: "IGES"
-        case .glb: "glTF (GLB)"
-        case .usdz: "USDZ"
-        }
-    }
-
-    var detail: String {
-        switch self {
-        case .stl: "Malla para impresión 3D"
-        case .threeMF: "Impresión 3D, con colores y unidades"
-        case .obj: "Malla con colores (.mtl)"
-        case .step: "Sólido exacto para otros programas CAD"
-        case .iges: "Sólido exacto, formato clásico"
-        case .glb: "Web, juegos y realidad aumentada"
-        case .usdz: "Vista rápida y realidad aumentada de Apple"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .stl, .threeMF: "printer"
-        case .obj: "cube"
-        case .step, .iges: "cube.transparent"
-        case .glb: "globe"
-        case .usdz: "arkit"
-        }
-    }
-
-    /// Options beyond the path: binary STL, and a USDZ made for viewing (meshes and pictures).
-    var extraParams: [String: Any] {
-        switch self {
-        case .stl: ["format": "stl"]
-        case .usdz: ["purpose": "distribution"]
-        default: [:]
-        }
-    }
-}
-
-/// Files to hand to the share sheet.
-struct ShareItem: Identifiable {
-    let id = UUID()
-    let urls: [URL]
-}
-
-extension EngineStore {
-    /// Writes the design (or only the selected bodies) in `format` to a temporary folder, then
-    /// offers the file in the share sheet. OBJ also writes its `.mtl`, and both are shared.
-    func export(_ format: ExportFormat, selectionOnly: Bool) {
-        let bodies = selectionOnly ? selectedBodies : []
-        if selectionOnly && bodies.isEmpty {
-            message = "Selecciona primero los cuerpos que quieres exportar."
-            return
-        }
-        if meshes.isEmpty {
-            message = "No hay cuerpos que exportar todavía."
-            return
-        }
-        let box = self.box
-        beginBusy()
-        worker.async {
-            let result = Result<[URL], Error> {
-                let fm = FileManager.default
-                // Each export in its own folder: an earlier export's share sheet may still be
-                // open, so its files must stay where they are.
-                let root = fm.temporaryDirectory.appendingPathComponent("Exportar", isDirectory: true)
-                let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                var name = ((try? box.engine.designName()) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                if bodies.count == 1 { name = bodies[0] }
-                name = name.components(separatedBy: CharacterSet(charactersIn: "/\\:?*\"<>|")).joined(separator: "-")
-                if name.isEmpty { name = "Diseño" }
-                let file = dir.appendingPathComponent(name).appendingPathExtension(format.fileExtension)
-                var params = format.extraParams
-                params["path"] = file.path
-                if !bodies.isEmpty { params["bodies"] = bodies }
-                let json = try EngineJSON.encode(params)
-                _ = try box.engine.execute(command: "file.export", paramsJson: json)
-                let written = try fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)
-                    .sorted { $0.pathExtension == format.fileExtension && $1.pathExtension != format.fileExtension }
-                guard !written.isEmpty else { throw CraftError.File(message: "El motor no escribió ningún archivo.") }
-                return written
-            }
-            Task { @MainActor in
-                self.endBusy()
-                switch result {
-                case .success(let urls): self.shareItem = ShareItem(urls: urls)
-                case .failure(let error): self.message = "No se pudo exportar \(format.title): \(Self.describe(error))"
-                }
-            }
-        }
-    }
-}
-
-
-// MARK: - Import
-
-/// What a picked file becomes, by its extension.
-enum ImportKind {
-    /// Mesh bodies (`file.insert_mesh`).
-    case mesh
-    /// Exact solids (`file.insert_step`).
-    case brep
-    /// Curves in a sketch (`sketch.insert_svg`).
-    case svg
-    /// Curves in a sketch (`sketch.insert_dxf`).
-    case dxf
-    /// A reference image (`canvas.insert`).
-    case image
-
-    static let meshExtensions = ["stl", "3mf", "obj", "glb", "gltf", "ply", "usdz", "usd", "usda", "usdc"]
-    static let brepExtensions = ["step", "stp", "igs", "iges", "3dm"]
-    static let svgExtensions = ["svg"]
-    static let dxfExtensions = ["dxf"]
-
-    init?(fileExtension ext: String) {
-        let e = ext.lowercased()
-        if Self.meshExtensions.contains(e) { self = .mesh }
-        else if Self.brepExtensions.contains(e) { self = .brep }
-        else if Self.svgExtensions.contains(e) { self = .svg }
-        else if Self.dxfExtensions.contains(e) { self = .dxf }
-        else if EngineStore.imageExtensions.contains(e) { self = .image }
-        else { return nil }
-    }
-
-    /// Whether it can come in while a sketch is being edited (into it, or on its plane).
-    var fitsInSketch: Bool { self == .svg || self == .dxf || self == .image }
-
-    /// The pictures the «Imagen de referencia» picker offers.
-    static var imageTypes: [UTType] { [.png, .jpeg, .heic, .image] }
-
-    /// The types the file picker offers.
-    static var contentTypes: [UTType] {
-        var types: [UTType] = [.usdz, .svg, .png, .jpeg, .heic]
-        for e in meshExtensions + brepExtensions + dxfExtensions {
-            if let t = UTType(filenameExtension: e), !types.contains(t) { types.append(t) }
-        }
-        return types
-    }
-}
-
-extension EngineStore {
-    /// Brings a picked file into the design: meshes as mesh bodies, STEP/IGES/Rhino as exact
-    /// solids. The file is copied into the app's temporary folder first, as the picker's URL
-    /// is only readable while it is open, and the design keeps a copy, not a link.
-    func importFile(_ url: URL) {
-        guard let kind = ImportKind(fileExtension: url.pathExtension) else {
-            message = "La app no sabe importar archivos .\(url.pathExtension)."
-            return
-        }
-        if sketch != nil, !kind.fitsInSketch {
-            message = "Dentro de un boceto solo se puede importar SVG, DXF o una imagen. Termina el boceto para importar mallas o sólidos."
-            return
-        }
-        // Copy off the main thread: a large STEP/STL would freeze touch and Pencil input.
-        let fm = FileManager.default
-        beginBusy()
-        DispatchQueue.global(qos: .userInitiated).async {
-            let result = Result<URL, Error> {
-                let scoped = url.startAccessingSecurityScopedResource()
-                defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-                // Each import in its own folder: a queued import's file must not be deleted by
-                // the next one while the engine still has to read it.
-                let root = fm.temporaryDirectory.appendingPathComponent("Importar", isDirectory: true)
-                let dir = root.appendingPathComponent(UUID().uuidString, isDirectory: true)
-                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
-                let local = dir.appendingPathComponent(url.lastPathComponent)
-                try fm.copyItem(at: url, to: local)
-                return local
-            }
-            Task { @MainActor in
-                switch result {
-                case .success(let local):
-                    if self.sketch != nil, !kind.fitsInSketch {
-                        try? fm.removeItem(at: local.deletingLastPathComponent())
-                        self.message = "Dentro de un boceto solo se puede importar SVG, DXF o una imagen. Termina el boceto para importar mallas o sólidos."
-                        self.endBusy()
-                        return
-                    }
-                    switch kind {
-                    case .mesh: self.importMesh(local)
-                    case .brep: self.importSolid(local)
-                    case .svg: self.importSVG(local)
-                    case .dxf: self.importSVG(local, format: "dxf")
-                    case .image: self.importImage(local)
-                    }
-                    // Drop the copy's hold: the import's own keeps `busy` true until it ends.
-                    self.endBusy()
-                case .failure(let error):
-                    self.endBusy()
-                    self.message = "No se pudo leer el archivo: \(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    private func importMesh(_ file: URL) {
-        let before = Set(meshes.map(\.name))
-        let cleanup = { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-        run("file.insert_mesh", ["path": file.path], undoable: true) { _ in
-            cleanup()
-            self.afterImport(before: before, file: file, mesh: true)
-        } failed: {
-            cleanup()
-        }
-    }
-
-    private func importSolid(_ file: URL) {
-        let before = Set(meshes.map(\.name))
-        let cleanup = { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-        run("file.insert_step", ["path": file.path, "link": false], undoable: true) { _ in
-            cleanup()
-            self.afterImport(before: before, file: file, mesh: false)
-        } failed: {
-            cleanup()
-        }
-    }
-
-    /// Once the meshes have reloaded: selects what came in and says what it is.
-    private func afterImport(before: Set<String>, file: URL, mesh: Bool) {
-        let box = self.box
-        worker.async {
-            let names = ((try? box.engine.displayMeshes()) ?? []).map(\.name).filter { !before.contains($0) }
-            Task { @MainActor in
-                self.selection = names.map { .body(name: $0) }
-                if !names.isEmpty { self.openImportScale() }
-                let what = names.count == 1 ? "1 cuerpo" : "\(names.count) cuerpos"
-                self.message = mesh
-                    ? "Importado «\(file.lastPathComponent)»: \(what) de malla. Para redondear, vaciar o perforar, tócalo y elige «Convertir en sólido»."
-                    : "Importado «\(file.lastPathComponent)»: \(what) sólido(s), listos para editar."
-            }
-        }
-    }
-
-    /// Rebuilds a mesh body as an editable solid (`mesh.convert`).
-    func convertMeshToSolid() {
-        guard let body = selectedBodies.first else { return }
-        run("mesh.convert", ["body": body, "repair": true], undoable: true) { _ in
-            self.message = "«\(body)» ya es un sólido editable."
-        }
-    }
-
-    /// Brings an SVG in as sketch curves, and nothing else (no solid, no projection):
-    /// - while a sketch is being edited, into that sketch, on its plane;
-    /// - else on the plane of the picked sketch, as a new sketch;
-    /// - else on the picked face (attached when flat; on a round face, the plane touching it);
-    /// - else on the ground plane (XY).
-    /// Centred on the sketch's origin at the drawing's own size. It is not selected afterwards,
-    /// so the extrude arrow a picked sketch shows does not sit under the next touch: a drag to
-    /// turn the view that started on that arrow extruded the drawing.
-    func importSVG(_ file: URL, format: String = "svg") {
-        let label = format.uppercased()
-        let activeID = sketch?.id
-        let intoActive = activeID != nil
-        var planes: [Any] = [SketchPlane.xy.commandValue]
-        var whereText = "en el plano XY"
-        if let plane = sketch?.plane, !intoActive {
-            // A sketch begun but still empty: a new sketch on its plane.
-            planes = [plane.commandValue]
-            whereText = "en el plano del boceto"
-            leaveSketch()
-        } else if intoActive {
-            planes = []
-            whereText = "en el boceto que estás editando"
-        } else if let id = selection.first?.sketchID, let layer = sketchLayers.first(where: { $0.id == id }) {
-            planes = [layer.plane.commandValue]
-            whereText = "en el plano de «\(layer.name)»"
-        } else if case .face(_, _, let point, let normal)? = selection.first(where: { $0.isFace }) {
-            var tangent = SketchPlane.onFace(point: point, normal: normal)
-            planes = [tangent.commandValue]
-            tangent.facePoint = nil
-            planes.append(tangent.commandValue)
-            whereText = "sobre la cara seleccionada"
-        }
-        activeTool = nil
-        if !intoActive { selection = [] }
-        let before = Set(timeline.map(\.id))
-        let box = self.box
-        beginBusy()
-        worker.async {
-            defer { try? FileManager.default.removeItem(at: file.deletingLastPathComponent()) }
-            let depth = box.engine.undoDepth()
-            let result = Result<(curves: [String], sketch: UInt64?), Error> {
-                func call(_ command: String, _ params: [String: Any]) throws -> [String: Any] {
-                    let json = try EngineJSON.encode(params)
-                    let text = try box.engine.execute(command: command, paramsJson: json)
-                    return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
-                }
-                /// The open sketch's curve ids (none open: empty).
-                func openCurves() -> Set<String> {
-                    let curves = (try? call("sketch.inspect", [:]))?["curves"] as? [[String: Any]] ?? []
-                    return Set(curves.compactMap { $0["id"] as? String })
-                }
-                /// Inserts the drawing into the open sketch, or a new one on `plane`; returns the
-                /// curves it added (from the reply, else what the sketch gained) and the sketch
-                /// it made, if any.
-                func insert(_ plane: Any?) throws -> (curves: [String], sketch: UInt64?) {
-                    let had = openCurves()
-                    var params: [String: Any] = ["path": file.path, "align": "center", "at": [0, 0]]
-                    if let plane { params["plane"] = plane }
-                    let root = try call("sketch.insert_\(format)", params)
-                    var curves = (root["created"] as? [String: Any])?["curves"] as? [String] ?? []
-                    if curves.isEmpty { curves = openCurves().subtracting(had).sorted() }
-                    return (curves, (root["created_sketch"] as? NSNumber)?.uint64Value)
-                }
-                if let activeID {
-                    // The insert reads the open sketch: open it just for this.
-                    _ = try call("sketch.edit", ["sketch": activeID])
-                    defer { _ = try? call("sketch.finish", [:]) }
-                    return try insert(nil)
-                }
-                // A failed insert changes nothing (no sketch is left open), so the next plane
-                // is tried as if it were the first.
-                var lastError: Error?
-                for plane in planes {
-                    do {
-                        let made = try insert(plane)
-                        _ = try call("sketch.finish", [:])
-                        return made
-                    } catch {
-                        lastError = error
-                        if (try? call("sketch.inspect", [:])) != nil { _ = try? call("sketch.cancel", [:]) }
-                        Self.rollBack(box, to: depth)
-                    }
-                }
-                throw lastError ?? CraftError.Engine(message: "No hay un plano donde ponerlo.")
-            }
-            if case .failure = result { Self.rollBack(box, to: depth) }
-            let steps = Int(box.engine.undoDepth() - depth)
-            Task { @MainActor in
-                self.endBusy()
-                switch result {
-                case .success(let made):
-                    if steps > 0 { self.registerUndo(named: "sketch.insert_\(format)", steps: steps) }
-                    let dirty: Set<UInt64>? = (made.sketch ?? activeID).map { [$0] }
-                    self.refresh(sketches: dirty)
-                    self.message = "\(label) importado \(whereText), solo como boceto: \(made.curves.count) curvas. Ajusta su tamaño, o «Omitir»."
-                    if intoActive {
-                        // In the sketch being edited: its new curves, picked, with the sketch's own Scale.
-                        if !made.curves.isEmpty {
-                            self.sketchSelection = made.curves
-                            self.sketchOp = SketchOp(kind: .scale)
-                        }
-                    } else {
-                        // Once the history has the new sketch, open Escalar on it.
-                        let box = self.box
-                        self.worker.async {
-                            let items = (try? box.engine.timeline()) ?? []
-                            let item = made.sketch.flatMap { id in items.first { $0.id == id } }
-                                ?? items.last { $0.kind == "Sketch" && !before.contains($0.id) }
-                            Task { @MainActor in
-                                guard let item else { return }
-                                self.selection = [.sketch(id: item.id, name: item.name)]
-                                self.openImportScale()
-                            }
-                        }
-                    }
-                case .failure(let error):
-                    self.message = "No se pudo importar el \(label): \(Self.describe(error))"
-                    self.refresh()
-                }
-            }
-        }
-    }
-
-    /// Takes the engine's undo history back to `depth` (see `CraftEngine.undoDepth`): what a
-    /// failed sequence of commands left there (a sketch opened and cancelled is two steps) must
-    /// not be what the next Deshacer takes back. Worker queue only.
-    fileprivate nonisolated static func rollBack(_ box: EngineBox, to depth: Int64) {
-        var tries = 0
-        while box.engine.undoDepth() > depth, tries < 32 {
-            guard (try? box.engine.undo()) != nil else { break }
-            tries += 1
-        }
-    }
-
-    // MARK: - Sketch onto a face
-
-    /// Waits for the face a sketch goes onto (plane or curved: cylinder, sphere…).
-    func pickFace(for kind: FaceAction.Kind, sketch id: UInt64, name: String) {
-        selection = []
-        panel = nil
-        activeTool = nil
-        faceTarget = FaceAction(kind: kind, sketch: id, name: name)
-        message = kind == .project
-            ? "Toca la cara sobre la que proyectar «\(name)». Puede ser plana o curva."
-            : "Toca la cara donde hacer el relieve o grabado de «\(name)»."
-    }
-
-    private func applyFaceAction(_ action: FaceAction, body: String, face: UInt32, point: SIMD3<Double>) {
-        switch action.kind {
-        case .project: projectSketch(action.sketch, name: action.name, body: body, face: face, point: point)
-        case .emboss: panel = .emboss(sketch: action.sketch, name: action.name, body: body, point: point)
-        }
-    }
-
-    /// Projects every curve of a sketch onto a face, along the sketch's normal, as linked 3D
-    /// curves of a new sketch (`sketch.project_to_surface`). They follow the face's shape, so
-    /// on a cylinder or a sphere they bend with it, and stay linked if the sketch changes.
-    ///
-    /// A round face can be met on both sides of the sketch (a sketch through a cylinder's axis);
-    /// the engine then picks a side on its own. So the result is checked against the tapped
-    /// point and, when it landed on the far side, made again from a point of the same face on
-    /// the other side of the sketch plane, keeping whichever lies nearer the tap.
-    private func projectSketch(_ id: UInt64, name: String, body: String, face: UInt32, point: SIMD3<Double>) {
-        guard let source = sketchLayers.first(where: { $0.id == id }) else {
-            message = "No encuentro el boceto «\(name)»."
-            return
-        }
-        let plane = source.plane
-        let alternate = Self.otherSidePoint(of: meshes.first { $0.name == body }, face: face, tap: point, plane: plane)
-        let box = self.box
-        beginBusy()
-        worker.async {
-            func call(_ command: String, _ params: [String: Any]) throws -> [String: Any] {
-                let json = try EngineJSON.encode(params)
-                let text = try box.engine.execute(command: command, paramsJson: json)
-                return (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any] ?? [:]
-            }
-            let depth = box.engine.undoDepth()
-            /// Projects into a new sketch, left open; returns how far its curves are from the tap.
-            /// A failed try leaves nothing behind, not even its undo steps.
-            func attempt(_ at: SIMD3<Double>, _ list: [[String: Any]]) throws -> Double {
-                do {
-                    _ = try call("sketch.create", ["plane": plane.commandValue])
-                    _ = try call("sketch.project_to_surface", ["curves": list, "face": [at.x, at.y, at.z],
-                                                               "body": body, "direction": "sketch"])
-                } catch {
-                    Self.rollBack(box, to: depth)
-                    throw error
-                }
-                let wires = (try? call("sketch.inspect", [:]))?["wires"] as? [[String: Any]] ?? []
-                var sum = SIMD3<Double>.zero, n = 0.0
-                for w in wires {
-                    for key in ["start", "end"] {
-                        if let v = w[key] as? [Double], v.count == 3 { sum += SIMD3(v[0], v[1], v[2]); n += 1 }
-                    }
-                }
-                return n > 0 ? simd_distance(sum / n, point) : 0
-            }
-            let result = Result<Int, Error> {
-                let inspect = try call("sketch.inspect", ["sketch": id])
-                let curves = (inspect["curves"] as? [[String: Any]] ?? []).compactMap { $0["id"] as? String }
-                guard !curves.isEmpty else { throw CraftError.Engine(message: "El boceto no tiene curvas.") }
-                guard curves.count <= 500 else { throw CraftError.Engine(message: "El boceto tiene más de 500 curvas; simplifícalo antes de proyectarlo.") }
-                let list = curves.map { ["sketch": id, "curve": $0] as [String: Any] }
-                let first = try attempt(point, list)
-                if let alternate {
-                    // One try at a time: the first is taken back (by undo, which leaves no
-                    // steps, unlike Cancel) and made again only if the other side is no nearer.
-                    Self.rollBack(box, to: depth)
-                    let second = (try? attempt(alternate, list)) ?? .infinity
-                    if second < first {
-                        _ = try call("sketch.finish", [:])
-                        return curves.count
-                    }
-                    Self.rollBack(box, to: depth)
-                    _ = try attempt(point, list)
-                }
-                _ = try call("sketch.finish", [:])
-                return curves.count
-            }
-            if case .failure = result { Self.rollBack(box, to: depth) }
-            let steps = Int(box.engine.undoDepth() - depth)
-            Task { @MainActor in
-                self.endBusy()
-                self.refresh()
-                switch result {
-                case .success(let n):
-                    if steps > 0 { self.registerUndo(named: "sketch.project_to_surface", steps: steps) }
-                    self.message = "Proyectadas \(n) curvas de «\(name)» sobre la cara."
-                case .failure(let error):
-                    self.message = "No se pudo proyectar: \(Self.describe(error))"
-                }
-            }
-        }
-    }
-
-    /// A point of the same face across the sketch plane from the tap, about where the tap's
-    /// mirror image is; nil when the face lies on one side only.
-    private static func otherSidePoint(of mesh: BodyMesh?, face: UInt32, tap: SIMD3<Double>, plane: SketchPlane) -> SIMD3<Double>? {
-        guard let mesh else { return nil }
-        let n = plane.normal
-        let side = simd_dot(tap - plane.origin, n)
-        guard abs(side) > 1e-6 else { return nil }
-        let mirror = tap - 2 * side * n
-        var best: (SIMD3<Double>, Double)?
-        let p = mesh.positions, idx = mesh.indices
-        for (t, f) in mesh.triangleFaces.enumerated() where f == face {
-            guard 3 * t + 2 < idx.count else { break }
-            // A corner, not the middle: corners lie on the real surface, a curved face's
-            // triangle middles a little inside it.
-            let i = Int(idx[3 * t]) * 3
-            guard i + 2 < p.count else { return nil }
-            let c = SIMD3(Double(p[i]), Double(p[i + 1]), Double(p[i + 2]))
-            guard simd_dot(c - plane.origin, n) * side < 0 else { continue }
-            let d = simd_distance(c, mirror)
-            if best == nil || d < best!.1 { best = (c, d) }
-        }
-        return best?.0
-    }
-
-    /// Raises (emboss) or cuts (deboss) a sketch's regions into the face: planar faces, cylinder
-    /// walls and other faces rounded like a cylinder (`solid.emboss`).
-    func emboss(sketch id: UInt64, body: String, point: SIMD3<Double>, depth: Double, deboss: Bool) {
-        panel = nil
-        run("solid.emboss", ["sketch": id, "depth": depth, "mode": deboss ? "deboss" : "emboss",
-                             "face": [point.x, point.y, point.z], "targets": [body]], undoable: true) { _ in
-            self.message = deboss ? "Grabado hecho." : "Relieve hecho."
-        }
-    }
-}
-
-
-// MARK: - Constraints
-
-/// An editable attribute shown when a sketch object is picked (radius, diameter, length, or a
-/// driving dimension already on it).
-struct SketchAttributeField: Identifiable {
-    enum Target {
-        case dimension(SketchConstraintItem)
-        case curveAttribute(curve: String, kind: CurveAttributeKind)
-    }
-    enum CurveAttributeKind { case length, radius, diameter, arcLength }
-    let id: String
-    let title: String
-    let value: Double
-    let unit: String
-    let target: Target
-}
-
-/// One constraint or dimension of a sketch, as `sketch.inspect` lists it.
-struct SketchConstraintItem: Identifiable, Equatable {
-    let id: String
-    let kind: String
-    let title: String
-    /// The parameter a dimension drives, and its expression and value.
-    let param: String?
-    let expression: String?
-    let value: Double?
-    /// The curves it ties, by id.
-    let curves: Set<String>
-    /// The points it ties (coincident, midpoint, symmetry…), by id.
-    var points: [String] = []
-
-    /// The engine's angle dimensions (their values are radians; the app shows degrees).
-    static let angleKinds: Set<String> = ["angle", "line_angle", "arc_sweep"]
-    var isAngle: Bool { Self.angleKinds.contains(kind.lowercased()) }
-    /// The unit a bare number in the editor means.
-    var unit: String { isAngle ? "°" : "mm" }
-}
-
-/// A curve of the sketch being edited, in sketch coordinates: what snapping aims at.
-struct SketchCurveGeo: Equatable {
-    let id: String
-    let type: String
-    let start: String?, end: String?, center: String?
-    let startAt: SIMD2<Double>?, endAt: SIMD2<Double>?, centerAt: SIMD2<Double>?
-    let radius: Double?
-}
-
-/// A sketch's constraints, and its curves' kinds (line, circle, arc…), for the panel.
-struct ConstraintInfo: Equatable {
-    let sketch: UInt64
-    let name: String
-    let editing: Bool
-    let items: [SketchConstraintItem]
-    let curveKinds: [String: String]
-    let fullyConstrained: Bool
-    let dof: Int?
-    /// Every point of the sketch (ends, centres, loose points, the origin), in sketch coordinates.
-    let points: [String: SIMD2<Double>]
-    let pointOrder: [String]
-    /// Lines, circles and arcs as geometry, for snapping.
-    let geometry: [SketchCurveGeo]
-    /// Points that belong to no curve (drawn with the point tool), the origin left out.
-    let loosePoints: [String]
-    /// Curves that follow something else (text, projections, sections): not drawn by hand.
-    let linkedCurves: Set<String>
-
-    /// A picked id's kind: a curve's type, or "point".
-    func kind(of id: String) -> String { curveKinds[id] ?? (points[id] != nil ? "point" : "") }
-
-    init?(inspectReply text: String, editing: Bool) {
-        guard let root = (try? JSONSerialization.jsonObject(with: Data(text.utf8))) as? [String: Any],
-              let id = (root["id"] as? NSNumber)?.uint64Value else { return nil }
-        sketch = id
-        name = root["name"] as? String ?? "Boceto"
-        self.editing = editing
-        fullyConstrained = root["fully_constrained"] as? Bool ?? false
-        dof = (root["dof"] as? NSNumber)?.intValue
-        let curves = root["curves"] as? [[String: Any]] ?? []
-        let curveIDs = curves.map { $0["id"] as? String ?? "" }
-        var kinds: [String: String] = [:]
-        for c in curves {
-            if let id = c["id"] as? String { kinds[id] = c["type"] as? String ?? "" }
-        }
-        curveKinds = kinds
-        linkedCurves = Set(curves.compactMap { c -> String? in
-            guard let id = c["id"] as? String, let link = c["link"], !(link is NSNull) else { return nil }
-            return id
-        })
-        let pointList = root["points"] as? [[String: Any]] ?? []
-        let pointIDs = pointList.map { $0["id"] as? String ?? "" }
-        func vec(_ any: Any?) -> SIMD2<Double>? {
-            guard let a = any as? [NSNumber], a.count >= 2 else { return nil }
-            return SIMD2(a[0].doubleValue, a[1].doubleValue)
-        }
-        var pts: [String: SIMD2<Double>] = [:]
-        for p in pointList { if let id = p["id"] as? String, let at = vec(p["at"]) { pts[id] = at } }
-        points = pts
-        pointOrder = pointIDs
-        var owned: Set<String> = ["origin"]
-        for c in curves {
-            for k in ["start", "end", "center"] { if let p = c[k] as? String { owned.insert(p) } }
-            for p in c["points"] as? [String] ?? [] { owned.insert(p) }
-        }
-        // Points of linked geometry (text, projections) are the link's, not loose.
-        for p in pointList where !(p["link"] == nil || p["link"] is NSNull) {
-            if let id = p["id"] as? String { owned.insert(id) }
-        }
-        loosePoints = pointIDs.filter { !owned.contains($0) && !$0.isEmpty }
-        geometry = curves.compactMap { c in
-            guard let id = c["id"] as? String else { return nil }
-            // A spline lists its points: its first and last are its ends, unless it closes.
-            let pts = (c["closed"] as? Bool ?? false) ? [] : (c["points"] as? [String] ?? [])
-            return SketchCurveGeo(id: id, type: c["type"] as? String ?? "",
-                                  start: c["start"] as? String ?? pts.first, end: c["end"] as? String ?? pts.last,
-                                  center: c["center"] as? String,
-                                  startAt: vec(c["start_at"]), endAt: vec(c["end_at"]), centerAt: vec(c["center_at"]),
-                                  radius: (c["radius"] as? NSNumber)?.doubleValue)
-        }
-        let curveKeys: Set<String> = ["l", "l1", "l2", "a", "b", "c", "c1", "c2", "e", "curve", "line", "circle", "arc"]
-        let pointKeys: Set<String> = ["p", "q", "p1", "p2", "point", "pt"]
-        var found: [SketchConstraintItem] = (root["constraints"] as? [[String: Any]] ?? []).compactMap { c in
-            guard let id = c["id"] as? String else { return nil }
-            var tied = Set<String>()
-            var tiedPoints: [String] = []
-            for (k, v) in c {
-                // `NSNumber(0) is Bool` holds in Swift, so a real JSON bool is told apart by its type.
-                guard let n = v as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID() else { continue }
-                let i = n.intValue
-                if curveKeys.contains(k), curveIDs.indices.contains(i) { tied.insert(curveIDs[i]) }
-                if pointKeys.contains(k), pointIDs.indices.contains(i) {
-                    let pid = pointIDs[i]
-                    tiedPoints.append(pid)
-                    let owner = String(pid.split(separator: ".").first ?? Substring(pid))
-                    if kinds[owner] != nil { tied.insert(owner) }
-                }
-            }
-            let kind = c["type"] as? String ?? ""
-            let name = c["name"] as? String ?? kind
-            var value = (c["value"] as? NSNumber)?.doubleValue
-            // An angle's value comes in radians; its expression (and the panel) in degrees.
-            if SketchConstraintItem.angleKinds.contains(kind.lowercased()), let v = value { value = v * 180 / .pi }
-            return SketchConstraintItem(id: id, kind: kind, title: Self.title(name: name, kind: kind), param: c["param"] as? String,
-                                        expression: c["expression"] as? String, value: value,
-                                        curves: tied, points: tiedPoints.sorted())
-        }
-        // Fijar is a flag on the curve, not a constraint: shown (and removed) as one all the same.
-        // `fixed` is also true for a linked curve (a projection, an include): that one is held by
-        // its link, not by a Fija that could be removed. And a curve a Fix constraint already
-        // lists is not listed twice.
-        let fixedByConstraint = Set(found.filter { $0.kind.lowercased() == "fix" }.flatMap(\.curves))
-        for c in curves where c["fixed"] as? Bool == true && c["link"] == nil {
-            guard let cid = c["id"] as? String, !fixedByConstraint.contains(cid) else { continue }
-            found.append(SketchConstraintItem(id: Self.fixedPrefix + cid, kind: "fixed", title: "Fija", param: nil,
-                                              expression: nil, value: nil, curves: [cid]))
-        }
-        items = found
-    }
-
-    static let fixedPrefix = "fixed:"
-
-    static func title(name: String, kind: String) -> String {
-        switch kind.lowercased() {
-        case "coincident": "Coincidente"
-        case "horizontal": "Horizontal"
-        case "vertical": "Vertical"
-        case "parallel": "Paralela"
-        case "perpendicular": "Perpendicular"
-        case "tangent": "Tangente"
-        case "equal": "Igual"
-        case "fix", "fixed": "Fija"
-        case "concentric": "Concéntrica"
-        case "collinear": "Colineal"
-        case "midpoint": "Punto medio"
-        case "symmetry", "symmetric": "Simétrica"
-        case "point_on_curve", "on_curve": "Sobre la curva"
-        case "length": "Longitud"
-        case "distance", "distance_x", "distance_y", "horizontal_distance", "vertical_distance": "Distancia"
-        case "radius": "Radio"
-        case "diameter": "Diámetro"
-        case "angle", "line_angle": "Ángulo"
-        case "arc_sweep": "Barrido"
-        case "arc_length": "Longitud de arco"
-        default: kind.contains("distance") ? "Distancia" : name
-        }
-    }
-}
-
-/// A constraint the picked curves could take.
-struct ConstraintAction: Identifiable {
-    let title: String
-    let symbol: String
-    let command: String
-    let params: [String: Any]
-    var id: String { title }
-}
-
-extension EngineStore {
-    /// Reads the constraints of the sketch being edited, else of the picked sketch.
-    func reloadConstraints() {
-        let editing = sketch != nil
-        let id = sketch?.id ?? selection.first?.sketchID
-        guard let id else {
-            if constraintInfo != nil { constraintInfo = nil }
-            if sketchAnalysis != SketchAnalysis() { sketchAnalysis = SketchAnalysis() }
-            return
-        }
-        let box = self.box
-        let combs = showCombs, ends = showLooseEnds
-        worker.async {
-            let reply = try? box.engine.execute(command: "sketch.inspect", paramsJson: "{\"sketch\": \(id)}")
-            let info = reply.flatMap { ConstraintInfo(inspectReply: $0, editing: editing) }
-            let analysis = editing && (combs || ends)
-                ? Self.analysis(of: id, info: info, combs: combs, ends: ends, engine: box.engine) : SketchAnalysis()
-            Task { @MainActor in
-                if self.sketchAnalysis != analysis { self.sketchAnalysis = analysis }
-                // Only for the sketch still worked on: a slower reply for one left meanwhile
-                // must not overwrite the next one's.
-                let still = self.sketch?.id ?? self.selection.first?.sketchID
-                guard still == id, (self.sketch != nil) == editing else {
-                    if still == nil { self.constraintInfo = nil }
-                    return
-                }
-                self.constraintInfo = info
-            }
-        }
-    }
-
-    /// What a constraint would do with the curves picked now.
-    func constraintStatus(_ kind: SketchConstraintKind) -> SketchConstraintKind.Status {
-        guard let info = constraintInfo, info.editing else { return .invalid("Edita un boceto para añadir restricciones.") }
-        return kind.status(picked: sketchSelection, kinds: sketchSelection.map { info.kind(of: $0) })
-    }
-
-    /// A tap on a constraint in the panel: applied at once when the picked curves are enough,
-    /// else it waits for the curves still missing (tapped next, in the drawing).
-    func chooseConstraint(_ kind: SketchConstraintKind) {
-        selectedConstraintID = nil
-        if pendingConstraint == kind {
-            pendingConstraint = nil
-            return
-        }
-        switch constraintStatus(kind) {
-        case .ready(let commands):
-            pendingConstraint = nil
-            applyConstraint(kind, commands)
-        case .needsMore:
-            pendingConstraint = kind
-            // The missing curves are picked with taps, so drawing stops.
-            if tool != .select { tool = .select }
-        case .invalid(let why):
-            pendingConstraint = nil
-            message = why
-        }
-    }
-
-    /// The pick changed while a constraint waits for curves.
-    private func advancePendingConstraint() {
-        guard let kind = pendingConstraint, !sketchSelection.isEmpty else { return }
-        switch constraintStatus(kind) {
-        case .ready(let commands):
-            pendingConstraint = nil
-            applyConstraint(kind, commands)
-        case .needsMore:
-            break
-        case .invalid(let why):
-            message = why
-            sketchSelection.removeLast()
-        }
-    }
-
-    func cancelPendingConstraint() { pendingConstraint = nil }
-
-    private func applyConstraint(_ kind: SketchConstraintKind, _ commands: [(String, [String: Any])]) {
-        for (i, (command, params)) in commands.enumerated() {
-            run(command, params, done: { _ in
-                if i == commands.count - 1 {
-                    self.sketchSelection = []
-                    self.reloadConstraints()
-                }
-            })
-        }
-    }
-
-    /// Removes a constraint or dimension from its sketch.
-    func deleteConstraint(_ item: SketchConstraintItem) {
-        guard let info = constraintInfo else { return }
-        var params: [String: Any] = ["entities": [item.id]]
-        if !info.editing { params["sketch"] = info.sketch }
-        if selectedConstraintID == item.id { selectedConstraintID = nil }
-        if item.id.hasPrefix(ConstraintInfo.fixedPrefix) {
-            var unfix: [String: Any] = ["entities": Array(item.curves), "fixed": false]
-            if !info.editing { unfix["sketch"] = info.sketch }
-            run("sketch.constraint.fix", unfix) { _ in self.reloadConstraints() }
-            return
-        }
-        run("sketch.delete", params) { _ in self.reloadConstraints() }
-    }
-
-    /// Sets a dimension's value (a number in the design's units, or an expression).
-    func setDimension(_ item: SketchConstraintItem, to text: String) {
-        guard let param = item.param else { return }
-        var expression = text.replacingOccurrences(of: ",", with: ".").replacingOccurrences(of: "°", with: "")
-            .trimmingCharacters(in: .whitespaces)
-        guard !expression.isEmpty else { return }
-        // A bare number means degrees for an angle and millimetres otherwise, as the panel shows.
-        if Double(expression) != nil { expression += item.isAngle ? " deg" : " mm" }
-        run("parameters.change", ["name": param, "expression": expression], undoable: true) { _ in self.reloadConstraints() }
-    }
-}
-
-
-/// What a point being drawn snapped to.
-enum SnapKind: String, Equatable {
-    case endpoint, midpoint, center, quadrant, intersection, onCurve, origin, axisX, axisY
-    case horizontal, vertical, perpendicular, loopStart, grid
-
-    var title: String {
-        switch self {
-        case .endpoint: "Extremo"
-        case .midpoint: "Punto medio"
-        case .center: "Centro"
-        case .quadrant: "Cuadrante"
-        case .intersection: "Intersección"
-        case .onCurve: "Sobre la curva"
-        case .origin: "Origen"
-        case .axisX: "Eje X"
-        case .axisY: "Eje Y"
-        case .horizontal: "Horizontal"
-        case .vertical: "Vertical"
-        case .perpendicular: "Perpendicular"
-        case .loopStart: "Cerrar"
-        case .grid: "Cuadrícula"
-        }
-    }
-
-    var symbol: String {
-        switch self {
-        case .endpoint, .loopStart: "square"
-        case .midpoint: "triangle"
-        case .center, .origin: "plus.circle"
-        case .quadrant: "diamond"
-        case .intersection: "xmark"
-        case .onCurve: "circle.dotted"
-        case .axisX, .axisY: "line.diagonal"
-        case .horizontal: "arrow.left.and.right"
-        case .vertical: "arrow.up.and.down"
-        case .perpendicular: "angle"
-        case .grid: "grid"
-        }
-    }
-}
-
-/// A constraint a snapped point brings with it once drawn.
-enum SnapLink: Equatable {
-    case point(String), midpoint(String), onCurve(String), perpendicular(String), horizontal, vertical
-
-    /// Ties of the point itself (not of the line drawn to it).
-    var isPointLink: Bool {
-        switch self {
-        case .point, .midpoint, .onCurve: true
-        default: false
-        }
-    }
-}
-
-/// Where a point being drawn lands, what it snapped to, and the ties that brings.
-struct SketchSnap: Equatable {
-    var at: SIMD2<Double>
-    var kind: SnapKind
-    var links: [SnapLink] = []
-}
-
-/// A drawn point and the ties to add for it; `from` is the previous vertex (for its line).
-struct PendingSnap {
-    let at: SIMD2<Double>
-    let from: SIMD2<Double>?
-    let links: [SnapLink]
-}
-
-/// The snap label on screen.
-struct SnapIndicator: Equatable {
-    let point: CGPoint
-    let kind: SnapKind
-}
-
-/// A marker beside a constrained curve, in view points. A constraint on two curves has one by
-/// each; `primary` is the one its editor opens from.
-struct ConstraintMarker: Identifiable, Equatable {
-    let id: String
-    let item: SketchConstraintItem
-    let point: CGPoint
-    let primary: Bool
-}
-
-/// The constraints and dimensions the panel offers, in its order.
-enum SketchConstraintKind: String, CaseIterable, Identifiable {
-    case horizontal, vertical, coincident, midpoint, parallel, perpendicular, tangent, equal, concentric, collinear, symmetric, fixed
-    case length, distance, angle, radius, diameter
-
-    var id: String { rawValue }
-    var isDimension: Bool { [.length, .distance, .angle, .radius, .diameter].contains(self) }
-
-    var title: String {
-        switch self {
-        case .horizontal: "Horizontal"
-        case .vertical: "Vertical"
-        case .coincident: "Coincidente"
-        case .midpoint: "Punto medio"
-        case .parallel: "Paralela"
-        case .perpendicular: "Perpendicular"
-        case .tangent: "Tangente"
-        case .equal: "Igual"
-        case .concentric: "Concéntrica"
-        case .collinear: "Colineal"
-        case .symmetric: "Simétrica"
-        case .fixed: "Fijar"
-        case .length: "Longitud"
-        case .distance: "Distancia"
-        case .angle: "Ángulo"
-        case .radius: "Radio"
-        case .diameter: "Diámetro"
-        }
-    }
-
-    /// What to pick, for the hint while it waits.
-    var needs: String {
-        switch self {
-        case .horizontal, .vertical: "una o más líneas"
-        case .coincident: "dos puntos, dos líneas, dos círculos o arcos, o un punto y una curva"
-        case .midpoint: "un punto y una línea"
-        case .parallel, .perpendicular, .collinear: "dos líneas"
-        case .tangent: "una línea y un círculo o arco, o dos círculos"
-        case .equal: "dos o más líneas, o dos o más círculos"
-        case .concentric: "dos círculos o arcos"
-        case .symmetric: "dos curvas y después la línea que hace de eje"
-        case .fixed: "las curvas que no deben moverse"
-        case .length: "una línea"
-        case .distance: "dos curvas"
-        case .angle: "dos líneas"
-        case .radius, .diameter: "un círculo o arco"
-        }
-    }
-
-    /// How many curves it takes at least.
-    var picks: Int {
-        switch self {
-        case .horizontal, .vertical, .fixed, .length, .radius, .diameter: 1
-        case .symmetric: 3
-        default: 2
-        }
-    }
-
-    enum Status {
-        case ready([(String, [String: Any])])
-        case needsMore(Int)
-        case invalid(String)
-    }
-
-    /// Checks the picked curves (and their kinds: line, circle, arc…) against what it takes.
-    func status(picked: [String], kinds: [String]) -> Status {
-        let line = { (k: String) in k == "line" }
-        let round = { (k: String) in k == "circle" || k == "arc" }
-        let wrong = Status.invalid("«\(title)» necesita \(needs).")
-        let missing = max(picks - picked.count, 0)
-        if picked.isEmpty { return .needsMore(picks) }
-        switch self {
-        case .horizontal, .vertical:
-            guard kinds.allSatisfy(line) else { return wrong }
-            let command = self == .horizontal ? "sketch.constraint.horizontal" : "sketch.constraint.vertical"
-            return .ready(picked.map { (command, ["line": $0]) })
-        case .parallel, .perpendicular, .collinear:
-            guard kinds.allSatisfy(line) else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            let command = "sketch.constraint.\(rawValue)"
-            return .ready(picked.dropFirst().map { (command, ["a": picked[0], "b": $0]) })
-        case .tangent:
-            guard picked.count <= 2 else { return wrong }
-            if missing > 0 { return kinds.allSatisfy { line($0) || round($0) } ? .needsMore(missing) : wrong }
-            guard kinds.contains(where: round) else { return wrong }
-            return .ready([("sketch.constraint.tangent", ["a": picked[0], "b": picked[1]])])
-        case .equal:
-            guard kinds.allSatisfy(line) || kinds.allSatisfy(round) else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            if picked.count == 2 { return .ready([("sketch.constraint.equal", ["a": picked[0], "b": picked[1]])]) }
-            return .ready([("sketch.constraint.equal", ["curves": picked])])
-        case .concentric:
-            guard kinds.allSatisfy(round) else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            return .ready(picked.dropFirst().map { ("sketch.constraint.concentric", ["a": picked[0], "b": $0]) })
-        case .symmetric:
-            guard picked.count <= 3 else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            guard line(kinds[2]), kinds[0] == kinds[1] || (round(kinds[0]) && round(kinds[1])) else { return wrong }
-            return .ready([("sketch.constraint.symmetry", ["a": picked[0], "b": picked[1], "line": picked[2]])])
-        case .coincident:
-            guard picked.count <= 2 else { return wrong }
-            if kinds.contains("point") {
-                if missing > 0 { return .needsMore(missing) }
-                // The point goes first; with two points either order works.
-                let (a, b) = kinds[0] == "point" ? (picked[0], picked[1]) : (picked[1], picked[0])
-                return .ready([("sketch.constraint.coincident", ["a": a, "b": b])])
-            }
-            // Two straight lines (made collinear) or two circles/arcs (concentric and equal) are
-            // accepted by the engine's Coincident too.
-            guard kinds.allSatisfy(line) || kinds.allSatisfy(round) else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            return .ready([("sketch.constraint.coincident", ["a": picked[0], "b": picked[1]])])
-        case .midpoint:
-            guard picked.count <= 2, kinds.allSatisfy({ $0 == "point" || line($0) }),
-                  kinds.filter({ $0 == "point" }).count <= 1, kinds.filter(line).count <= 1 else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            let (a, b) = kinds[0] == "point" ? (picked[0], picked[1]) : (picked[1], picked[0])
-            return .ready([("sketch.constraint.midpoint", ["a": a, "b": b])])
-        case .fixed:
-            return .ready([("sketch.constraint.fix", ["entities": picked])])
-        case .length:
-            guard picked.count == 1, line(kinds[0]) else { return wrong }
-            return .ready([("sketch.dimension", ["entities": picked, "type": "length"])])
-        case .radius, .diameter:
-            guard picked.count == 1, round(kinds[0]) else { return wrong }
-            return .ready([("sketch.dimension", ["entities": picked, "type": rawValue])])
-        case .angle:
-            guard picked.count <= 2, kinds.allSatisfy(line) else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            return .ready([("sketch.dimension", ["entities": picked, "type": "angle"])])
-        case .distance:
-            guard picked.count <= 2 else { return wrong }
-            if missing > 0 { return .needsMore(missing) }
-            return .ready([("sketch.dimension", ["entities": picked])])
-        }
-    }
-}
 
 // MARK: - Scale
 

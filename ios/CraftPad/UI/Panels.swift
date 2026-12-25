@@ -199,14 +199,9 @@ struct ToolPanel: View {
             case .rotate: RotateControls(tool: binding, sketch: store.rotateSketch?.name)
             case .scale: ScaleControls(tool: binding, size: store.selectionSize, sketch: store.scaleSketch != nil)
             case .mirror: MirrorControls(tool: binding)
-            case .patternLinear:
-                LinearPatternControls(tool: binding, isSketch: false)
-            case .patternCircular:
-                CircularPatternControls(store: store, tool: binding, isSketch: false)
-            case .sketchPatternLinear:
-                LinearPatternControls(tool: binding, isSketch: true)
-            case .sketchPatternCircular:
-                CircularPatternControls(store: store, tool: binding, isSketch: true)
+            // Patterns have no side dialog: PatternBar floats over the viewport.
+            case .patternLinear, .patternCircular, .sketchPatternLinear, .sketchPatternCircular:
+                EmptyView()
             case .union, .subtract, .intersect: Toggle("Conservar los cuerpos que se usan", isOn: binding.keepTools)
             case .box, .cylinder, .sphere, .cone, .torus, .constructPlane, .constructAxis, .constructPoint, .sweep, .loft,
             .splitBody, .splitFace, .replaceFace, .edgeOffset, .align, .draft, .hole, .thread:
@@ -571,144 +566,6 @@ private struct MirrorControls: View {
         }
     }
 }
-
-private struct LinearPatternControls: View {
-    @Binding var tool: ToolState
-    var isSketch = false
-
-    private var axes: [WorldAxis] { isSketch ? [.x, .y] : WorldAxis.allCases }
-    private var quantity: Binding<Int> {
-        Binding(get: { tool.count + 1 }, set: { tool.count = max(1, $0 - 1) })
-    }
-    private var quantity2: Binding<Int> {
-        Binding(get: { tool.count2 + 1 }, set: { tool.count2 = max(1, $0 - 1) })
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Stepper("Cantidad: \(tool.count + 1) (incluye el original)", value: quantity, in: 2...100)
-            Picker("Tipo de distancia", selection: $tool.patternDistanceMode) {
-                ForEach(PatternMeasureMode.allCases) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            LengthField(title: tool.patternDistanceMode == .total ? "Distancia total" : "Separación",
-                        value: $tool.spacing)
-            VStack(alignment: .leading, spacing: 4) {
-                Text(isSketch ? "Dirección 1 (ejes del boceto)" : "Dirección 1")
-                    .font(.subheadline).foregroundStyle(.secondary)
-                Picker("Dirección 1", selection: $tool.patternAxis1) {
-                    ForEach(axes) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-            Toggle("Segunda dirección", isOn: $tool.patternSecondDirection)
-            if tool.patternSecondDirection {
-                Divider()
-                Stepper("Cantidad 2: \(tool.count2 + 1) (incluye el original)", value: quantity2, in: 2...100)
-                Picker("Tipo de distancia 2", selection: $tool.patternDistanceMode2) {
-                    ForEach(PatternMeasureMode.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                LengthField(title: tool.patternDistanceMode2 == .total ? "Distancia total 2" : "Separación 2",
-                            value: $tool.spacing2)
-                Picker("Dirección 2", selection: $tool.patternAxis2) {
-                    ForEach(axes) { Text($0.rawValue).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-            }
-            if !isSketch {
-                Divider()
-                Picker("Resultado", selection: $tool.patternJoin) {
-                    Text("Cuerpo nuevo").tag(false)
-                    Text("Unir").tag(true)
-                }
-                .pickerStyle(.segmented)
-                Text("Arrastra la flecha naranja para ajustar la distancia de la dirección 1.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            } else {
-                Text("El patrón mantiene las restricciones del boceto y se aplica al pulsar Aceptar.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
-private struct CircularPatternControls: View {
-    @ObservedObject var store: EngineStore
-    @Binding var tool: ToolState
-    var isSketch = false
-
-    private var quantity: Binding<Int> {
-        Binding(get: { tool.count + 1 }, set: { tool.count = max(1, $0 - 1) })
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Stepper("Cantidad: \(tool.count + 1) (incluye el original)", value: quantity, in: 2...360)
-            Picker("Tipo de ángulo", selection: $tool.patternAngleMode) {
-                ForEach(PatternMeasureMode.allCases) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            LengthField(title: tool.patternAngleMode == .total ? "Ángulo total" : "Ángulo entre copias",
-                        value: $tool.angle, unit: "°")
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Centro de giro").font(.subheadline).foregroundStyle(.secondary)
-                if isSketch {
-                    if store.patternCenterPicking {
-                        Text("Toca un punto o el centro de un círculo en el boceto.")
-                            .font(.footnote).foregroundStyle(.orange)
-                        Button("Cancelar selección") { store.patternCenterPicking = false }
-                            .buttonStyle(.bordered).controlSize(.small)
-                    } else {
-                        Text("Sin elegir: centro del boceto.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Button("Elegir centro en el boceto") { store.patternCenterPicking = true }
-                            .buttonStyle(.bordered).controlSize(.small)
-                    }
-                } else {
-                    if store.patternCenterPicking {
-                        Text("Toca una arista recta o circular, o una cara cilíndrica/redonda, para usarla como eje y centro de giro.")
-                            .font(.footnote).foregroundStyle(.orange)
-                        Button("Cancelar selección") { store.patternCenterPicking = false }
-                            .buttonStyle(.bordered).controlSize(.small)
-                    } else if let ref = tool.patternCenterRef {
-                        Text(ref.kind == .face ? "Cara de «\(ref.body)»" : "Arista de «\(ref.body)»")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        HStack(spacing: 8) {
-                            Button("Elegir otro") { store.patternCenterPicking = true }
-                                .buttonStyle(.bordered).controlSize(.small)
-                            Button("Quitar") { tool.patternCenterRef = nil }
-                                .buttonStyle(.bordered).controlSize(.small)
-                        }
-                    } else {
-                        Text("Sin elegir: gira alrededor del eje \(tool.patternAxis.rawValue) de la escena.")
-                            .font(.footnote).foregroundStyle(.secondary)
-                        Picker("Eje", selection: $tool.patternAxis) {
-                            ForEach(WorldAxis.allCases) { Text("Eje \($0.rawValue)").tag($0) }
-                        }
-                        .pickerStyle(.segmented)
-                        Button("Elegir centro en el modelo") { store.patternCenterPicking = true }
-                            .buttonStyle(.bordered).controlSize(.small)
-                    }
-                }
-            }
-            if !isSketch {
-                Divider()
-                Picker("Resultado", selection: $tool.patternJoin) {
-                    Text("Cuerpo nuevo").tag(false)
-                    Text("Unir").tag(true)
-                }
-                .pickerStyle(.segmented)
-            } else {
-                Text("El patrón mantiene las restricciones del boceto y se aplica al pulsar Aceptar.")
-                    .font(.footnote).foregroundStyle(.secondary)
-            }
-        }
-    }
-}
-
 
 // MARK: - Export
 

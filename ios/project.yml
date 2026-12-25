@@ -26,46 +26,17 @@ targets:
     dependencies:
       - framework: ../build/CraftPadCore.xcframework
         embed: false
-    info:
-      path: CraftPad/Info.plist
-      properties:
-        CFBundleDisplayName: CraftPad
-        LSSupportsOpeningDocumentsInPlace: true
-        # The project library lives in the app's Documents folder; expose it in Files.
-        UIFileSharingEnabled: true
-        UIApplicationSceneManifest:
-          UIApplicationSupportsMultipleScenes: true
-        UIRequiresFullScreen: false
-        # Without a launch screen iOS runs the app letterboxed in a compatibility size.
-        UILaunchScreen: {}
-        # Trackpad and mouse clicks arrive as .indirectPointer touches (CADCanvasView handles them).
-        UIApplicationSupportsIndirectInputEvents: true
-        UISupportedInterfaceOrientations~ipad:
-          - UIInterfaceOrientationPortrait
-          - UIInterfaceOrientationPortraitUpsideDown
-          - UIInterfaceOrientationLandscapeLeft
-          - UIInterfaceOrientationLandscapeRight
-        # SolidCraft designs (.sc). Exported, not imported: DocumentGroup only creates new
-        # documents of a type the app exports; with an imported type "Create Document" spins and
-        # never opens. The identifier is SolidCraft's own, so files stay compatible; if SolidCraft
-        # ever ships an iOS app that exports it, switch this back to UTImportedTypeDeclarations.
-        UTExportedTypeDeclarations:
-          - UTTypeIdentifier: io.solidcraft.design
-            UTTypeDescription: SolidCraft Design
-            UTTypeConformsTo: [public.data, public.content]
-            UTTypeTagSpecification:
-              public.filename-extension: [sc, solidcraft]
-        CFBundleDocumentTypes:
-          - CFBundleTypeName: SolidCraft Design
-            CFBundleTypeRole: Editor
-            LSHandlerRank: Owner
-            LSItemContentTypes: [io.solidcraft.design]
+    resources:
+      - path: CraftPad/PrivacyInfo.xcprivacy
+        buildPhase: resources
     # DEVELOPMENT_TEAM comes from ios/Local.xcconfig (not in git), included by Signing.xcconfig.
     configFiles:
       Debug: Signing.xcconfig
       Release: Signing.xcconfig
     settings:
       base:
+        # Single source of truth for the app's Info.plist (XcodeGen must not regenerate it).
+        INFOPLIST_FILE: CraftPad/Info.plist
         # Still the first identifier: iPadOS ties the app's Documents (the projects) to it, so a new
         # one would install as another app, without them.
         PRODUCT_BUNDLE_IDENTIFIER: dev.nicoloaiza.SolidCraftPad

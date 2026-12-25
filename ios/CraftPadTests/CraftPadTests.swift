@@ -121,13 +121,12 @@ final class CraftPadTests: XCTestCase {
         XCTAssertEqual(totalCirc["angle"] as? String, "90.0 deg")
         XCTAssertEqual(totalCirc["join"] as? Bool, true)
 
-        circular.patternCenterRef = PatternCenterRef(kind: .face, body: "Cubo", point: [1, 2, 3])
-        guard case .success((_, let ref)) = circular.command(selection: [], target: nil, bodies: ["Cubo"]) else {
-            return XCTFail("a centre-picked circular pattern should build")
+        circular.patternReversed = true
+        guard case .success((_, let reversed)) = circular.command(selection: [], target: nil, bodies: ["Cubo"]) else {
+            return XCTFail("a reversed circular pattern should build")
         }
-        let refAxis = ref["axis"] as? [String: Any]
-        XCTAssertEqual(refAxis?["face"] as? [Double], [1, 2, 3])
-        XCTAssertEqual(refAxis?["body"] as? String, "Cubo")
+        XCTAssertEqual(reversed["reversed"] as? Bool, true)
+        XCTAssertEqual((reversed["axis"] as? [String: Any])?["origin"] as? [Double], [5, 0, 0])
     }
 
     func testSketchPatternBuildsCommandsForSelectedCurves() {
@@ -382,7 +381,8 @@ final class CraftPadTests: XCTestCase {
             name: "Quad", positions: [0, 0, 0, 10, 0, 0, 10, 10, 0, 0, 10, 0],
             normals: [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1], indices: [0, 1, 2, 0, 2, 3],
             triangleFaces: [0, 1], edgePoints: [0, 0, 0, 10, 0, 0], edgeStarts: [0],
-            color: [0.7, 0.7, 0.7], opacity: 1, isMesh: false)
+            color: [0.7, 0.7, 0.7], opacity: 1, isMesh: false,
+            boundsMin: [0, 0, 0], boundsMax: [10, 10, 0], fingerprint: 42)
         var firstBounds: (SIMD3<Double>, SIMD3<Double>)?
         renderer.onFirstBounds = { lo, hi in firstBounds = (lo, hi) }
         renderer.setMeshes([mesh])
@@ -392,6 +392,24 @@ final class CraftPadTests: XCTestCase {
         XCTAssertNotNil(renderer.bounds)
         renderer.selection = (0..<8).map { .face(body: "Quad", face: UInt32($0), point: .zero, normal: [0, 0, 1]) }
         XCTAssertEqual(renderer.selection.count, 8)
+    }
+
+    func testPrivacyManifestDeclaresTheRequiredReasons() throws {
+        let bundle = Bundle(for: EngineStore.self)
+        let url = bundle.url(forResource: "PrivacyInfo", withExtension: "xcprivacy")
+            ?? Bundle.main.url(forResource: "PrivacyInfo", withExtension: "xcprivacy")
+        let manifest = try XCTUnwrap(url, "PrivacyInfo.xcprivacy must be in the app bundle")
+        let data = try Data(contentsOf: manifest)
+        let plist = try XCTUnwrap(try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+        XCTAssertEqual(plist["NSPrivacyTracking"] as? Bool, false)
+        let types = try XCTUnwrap(plist["NSPrivacyAccessedAPITypes"] as? [[String: Any]])
+        let reasons = Dictionary(uniqueKeysWithValues: types.compactMap { entry -> (String, [String])? in
+            guard let name = entry["NSPrivacyAccessedAPIType"] as? String,
+                  let list = entry["NSPrivacyAccessedAPITypeReasons"] as? [String] else { return nil }
+            return (name, list)
+        })
+        XCTAssertEqual(reasons["NSPrivacyAccessedAPICategoryUserDefaults"], ["CA92.1"])
+        XCTAssertTrue((reasons["NSPrivacyAccessedAPICategoryFileTimestamp"] ?? []).contains("C617.1"))
     }
 
     func testLicencesShipInsideTheApp() throws {
@@ -424,6 +442,46 @@ final class CraftPadTests: XCTestCase {
 
     /// A filleted and shelled ellipse overflows the half megabyte of a dispatch queue's stack,
     /// which ends the process: building it and opening it again must work on the engine's thread.
+    func testOpenDocumentRegistryAllowsOneEditorPerDesign() {
+        let url = URL(fileURLWithPath: "/tmp/craftpad-registry-\(UUID().uuidString).sc")
+        XCTAssertTrue(OpenDocumentRegistry.shared.claim(url))
+        XCTAssertFalse(OpenDocumentRegistry.shared.claim(url), "the same design cannot open twice")
+        OpenDocumentRegistry.shared.release(url)
+        XCTAssertTrue(OpenDocumentRegistry.shared.claim(url), "closing it frees the path")
+        OpenDocumentRegistry.shared.release(url)
+    }
+
+    func testPickRayRejectsDistantBoxes() {
+        let down = Ray(origin: [0, 0, 10], direction: [0, 0, -1])
+        XCTAssertTrue(ViewportPicker.rayHitsBox(down, [-5, -5, -5], [5, 5, 5]))
+        XCTAssertFalse(ViewportPicker.rayHitsBox(down, [10, 10, -5], [20, 20, 5]), "a ray outside the box must miss")
+        let diagonal = Ray(origin: [0, 0, 10], direction: [1, 0, -1])
+        XCTAssertTrue(ViewportPicker.rayHitsBox(diagonal, [4, -1, 4], [6, 1, 6]))
+    }
+
+    func testRendererBoundsIncludeReusedBodies() {
+        guard let device = MTLCreateSystemDefaultDevice() else { return XCTFail("the simulator has a Metal device") }
+        func triangle(_ name: String, x: Double) -> BodyMesh {
+            BodyMesh(name: name,
+                     positions: [Float(x), 0, 0, Float(x + 10), 0, 0, Float(x), 10, 0],
+                     normals: [0, 0, 1, 0, 0, 1, 0, 0, 1],
+                     indices: [0, 1, 2], triangleFaces: [0],
+                     edgePoints: [Float(x), 0, 0, Float(x + 10), 0, 0], edgeStarts: [0],
+                     color: [0.7, 0.7, 0.7], opacity: 1, isMesh: false,
+            boundsMin: [Float(x), 0, 0], boundsMax: [Float(x + 10), 10, 0],
+            fingerprint: UInt64(x + 1000))
+        }
+        let a = triangle("A", x: 0), b = triangle("B", x: 100)
+        let first = ViewportRenderer.makeBodies([a, b], device: device, reusing: [:])
+        XCTAssertEqual(first.1?.0.x ?? -1, 0, accuracy: 0.01)
+        XCTAssertEqual(first.1?.1.x ?? -1, 110, accuracy: 0.01)
+        let previous = Dictionary(uniqueKeysWithValues: first.0.map { ($0.name, $0) })
+        // A is reused, B moves: both must contribute to the scene's bounds.
+        let second = ViewportRenderer.makeBodies([a, triangle("B", x: 200)], device: device, reusing: previous)
+        XCTAssertEqual(second.1?.0.x ?? -1, 0, accuracy: 0.01, "the reused body still counts")
+        XCTAssertEqual(second.1?.1.x ?? -1, 210, accuracy: 0.01, "the moved body's new bounds count")
+    }
+
     func testEngineThreadHasRoomForADeepDesign() throws {
         let worker = EngineWorker(name: "prueba.motor")
         let done = expectation(description: "built and reopened")

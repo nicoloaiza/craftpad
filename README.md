@@ -108,11 +108,12 @@ Cuando el Pencil está dibujando, la palma y los dedos apoyados no mueven la vis
 
 **Modelado:** la barra de iconos de la izquierda cambia según lo que tengas seleccionado: una cara
 ofrece Boceto aquí, Desfasar cara o Vaciar; una arista, Redondear y Chaflán; un cuerpo, Mover/Rotar,
-Escalar o Simetría. Los submenús se abren a la derecha, y los nombres de los iconos se pueden
-mostrar u ocultar. El resultado se ve en vivo antes de aceptar (`Session::preview_visible_world`: no
-toca el documento). Los valores se ajustan arrastrando las flechas naranjas o tocando la cifra, que
-abre la calculadora (admite sumas como «10+5»). Tocar suma o quita elementos de la selección, y
-arrastrar el Pencil sobre el modelo elige las aristas que quedan dentro del recuadro.
+Escalar o Simetría, y un submenú «Patrón» a la derecha con **Lineal** y **Circular** (también solo
+iconos). El nombre de cada icono aparece al pasar el Pencil o el puntero, con VoiceOver y en la
+ayuda, nunca en línea. El resultado se ve en vivo antes de aceptar (`Session::preview_visible_world`:
+no toca el documento). Los valores se ajustan arrastrando las flechas o el punto naranja, o tocando
+la cifra, que abre la calculadora (admite sumas como «10+5»). Tocar suma o quita elementos de la
+selección, y arrastrar el Pencil sobre el modelo elige las aristas que quedan dentro del recuadro.
 
 ## Qué hace
 

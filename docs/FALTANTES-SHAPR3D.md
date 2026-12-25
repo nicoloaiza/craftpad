@@ -107,11 +107,11 @@ dice «falta en el motor», no hay comando todavía).
 
 ## Mejoras de uso pedidas (fuera de la lista de Shapr3D)
 
-- [x] Barra izquierda solo con iconos y submenús a la derecha; cada icono responde en todo su cuadro y no hay repetidos
-- [x] Tooltips al pasar el Pencil y nombres a la derecha que se muestran u ocultan. Sin desbordes ni parpadeo en los submenús.
+- [x] Barra izquierda solo con iconos y submenús a la derecha, también de iconos; cada botón responde en todo su cuadro, sin nombres en línea; el nombre aparece en tooltip, ayuda y VoiceOver
+- [x] Tooltips al pasar el Pencil o mantener pulsado, sin nombres en línea ni desbordes o parpadeo en los submenús.
 - [x] Lista de elementos: selección múltiple de cuerpos y operación sobre todos
 - [x] Visibilidad independiente por cuerpo
-- [x] Patrones: «Espaciado» y «Total» bien definidos; el patrón lineal sin flechas
+- [x] Patrones: «Espaciado» y «Total» bien definidos; patrón circular con punto de giro arrastrable, flechas de eje/sentido, ángulo con calculadora o anillos, cantidad (3× por defecto) y orientación «Uniforme»/«Girado»; patrón lineal con el mismo manipulador y separación en vez de ángulo
 - [x] Manipulador de mover y girar para cuerpos, bocetos y curvas, con pivote, «Copia» y calculadora
 - [x] Texto con las fuentes del sistema del iPad
 - [x] Menús sin «próximamente» en lo que ya funciona: Renombrar, Mover boceto, Copiar boceto, Desfase, Simetría de boceto, Aislar

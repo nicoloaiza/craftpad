@@ -15,7 +15,7 @@ private struct Uniforms {
 }
 
 /// One body on the GPU.
-private struct GPUBody {
+struct GPUBody {
     let name: String
     let vertices: MTLBuffer
     let indices: MTLBuffer
@@ -25,8 +25,10 @@ private struct GPUBody {
     let color: SIMD4<Float>
     /// Centre of the body's bounds, to draw see-through bodies from the farthest to the nearest.
     let center: SIMD3<Float>
-    /// The mesh these buffers were built from, to reuse them when the body did not change.
-    let source: BodyMesh
+    /// World bounds of the uploaded mesh, reused to compute the whole scene's bounds.
+    let bounds: (SIMD3<Double>, SIMD3<Double>)
+    /// Fingerprint of the mesh these buffers were built from, to reuse them when unchanged.
+    let fingerprint: UInt64
 }
 
 /// Draws bodies, their edges, the active sketch and the stroke in progress.
@@ -305,11 +307,15 @@ final class ViewportRenderer: NSObject, MTKViewDelegate {
     /// Builds the GPU buffers for `meshes`, reusing `previous` for every body whose mesh is
     /// unchanged. Vertices are split per (vertex, face) so a vertex shared by several faces
     /// carries the right face id for the highlight. Safe to call off the main thread.
-    private static func makeBodies(_ meshes: [BodyMesh], device: MTLDevice,
+    static func makeBodies(_ meshes: [BodyMesh], device: MTLDevice,
                                    reusing previous: [String: GPUBody]) -> ([GPUBody], (SIMD3<Double>, SIMD3<Double>)?) {
         var lo = SIMD3<Double>(repeating: .infinity), hi = SIMD3<Double>(repeating: -.infinity)
         let made: [GPUBody] = meshes.compactMap { mesh in
-            if let old = previous[mesh.name], old.source == mesh { return old }
+            if let old = previous[mesh.name], old.fingerprint == mesh.fingerprint {
+                lo = simd_min(lo, old.bounds.0)
+                hi = simd_max(hi, old.bounds.1)
+                return old
+            }
             let count = mesh.positions.count / 3
             guard count > 0, !mesh.indices.isEmpty else { return nil }
             let triCount = min(mesh.triangleFaces.count, mesh.indices.count / 3)
@@ -321,6 +327,8 @@ final class ViewportRenderer: NSObject, MTKViewDelegate {
             // Keyed by (original vertex, face): shared corners get one vertex per face.
             var cornerIndex: [CornerKey: UInt32] = [:]
             var sum = SIMD3<Double>.zero
+            var bodyLo = SIMD3<Double>(repeating: .infinity)
+            var bodyHi = SIMD3<Double>(repeating: -.infinity)
             var used = 0
             for t in 0..<triCount {
                 let i0 = Int(mesh.indices[t * 3]), i1 = Int(mesh.indices[t * 3 + 1]), i2 = Int(mesh.indices[t * 3 + 2])
@@ -337,8 +345,8 @@ final class ViewportRenderer: NSObject, MTKViewDelegate {
                     let index = UInt32(interleaved.count / 7)
                     cornerIndex[key] = index
                     let p = SIMD3<Double>(Double(mesh.positions[i * 3]), Double(mesh.positions[i * 3 + 1]), Double(mesh.positions[i * 3 + 2]))
-                    lo = simd_min(lo, p)
-                    hi = simd_max(hi, p)
+                    bodyLo = simd_min(bodyLo, p)
+                    bodyHi = simd_max(bodyHi, p)
                     sum += p
                     used += 1
                     interleaved.append(contentsOf: mesh.positions[(i * 3)..<(i * 3 + 3)])
@@ -351,7 +359,9 @@ final class ViewportRenderer: NSObject, MTKViewDelegate {
                     newIndices.append(index)
                 }
             }
-            guard used > 0, !newIndices.isEmpty,
+            lo = simd_min(lo, bodyLo)
+            hi = simd_max(hi, bodyHi)
+            guard used > 0, bodyLo.x.isFinite, bodyHi.x.isFinite, !newIndices.isEmpty,
                   let vb = device.makeBuffer(bytes: interleaved, length: interleaved.count * 4),
                   let ib = device.makeBuffer(bytes: newIndices, length: newIndices.count * 4)
             else { return nil }
@@ -360,7 +370,8 @@ final class ViewportRenderer: NSObject, MTKViewDelegate {
             let c = mesh.color.count >= 3 ? SIMD3<Float>(mesh.color[0], mesh.color[1], mesh.color[2]) : [0.72, 0.74, 0.77]
             return GPUBody(name: mesh.name, vertices: vb, indices: ib, indexCount: newIndices.count,
                            edges: eb, edgeVertexCount: edgeLines.count / 3, color: SIMD4(c, mesh.opacity),
-                           center: SIMD3<Float>(sum / Double(used)), source: mesh)
+                           center: SIMD3<Float>(sum / Double(used)), bounds: (bodyLo, bodyHi),
+                           fingerprint: mesh.fingerprint)
         }
         return (made, lo.x.isFinite ? (lo, hi) : nil)
     }

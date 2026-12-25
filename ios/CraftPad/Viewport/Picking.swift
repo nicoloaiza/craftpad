@@ -12,6 +12,49 @@ enum ViewportPicker {
         return simd_dot(SIMD3(c.x, c.y, c.z), p) > c.w + 1e-6
     }
 
+    /// Slab test against an axis-aligned box: rejects a whole body before touching its triangles.
+    static func rayHitsBox(_ ray: Ray, _ lo: SIMD3<Double>, _ hi: SIMD3<Double>) -> Bool {
+        let o = ray.origin, d = ray.direction
+        var tMin = 0.0, tMax = Double.infinity
+        for axis in 0..<3 {
+            let a = axis == 0 ? o.x : axis == 1 ? o.y : o.z
+            let dir = axis == 0 ? d.x : axis == 1 ? d.y : d.z
+            let l = axis == 0 ? lo.x : axis == 1 ? lo.y : lo.z
+            let h = axis == 0 ? hi.x : axis == 1 ? hi.y : hi.z
+            if abs(dir) < 1e-12 {
+                if a < l || a > h { return false }
+            } else {
+                var t1 = (l - a) / dir, t2 = (h - a) / dir
+                if t1 > t2 { swap(&t1, &t2) }
+                tMin = max(tMin, t1)
+                tMax = min(tMax, t2)
+                if tMin > tMax { return false }
+            }
+        }
+        return true
+    }
+
+    private static func screenBox(_ lo: SIMD3<Double>, _ hi: SIMD3<Double>,
+                                  camera: OrbitCamera, size: CGSize) -> CGRect? {
+        var rect: CGRect?
+        for x in [lo.x, hi.x] {
+            for y in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    guard let p = camera.project(SIMD3(x, y, z), in: size) else { continue }
+                    rect = rect.map { $0.union(CGRect(origin: p, size: .zero)) } ?? CGRect(origin: p, size: .zero)
+                }
+            }
+        }
+        return rect
+    }
+
+    private static func validBounds(_ mesh: BodyMesh) -> (SIMD3<Double>, SIMD3<Double>)? {
+        guard mesh.boundsMin.count == 3, mesh.boundsMax.count == 3 else { return nil }
+        let lo = SIMD3<Double>(Double(mesh.boundsMin[0]), Double(mesh.boundsMin[1]), Double(mesh.boundsMin[2]))
+        let hi = SIMD3<Double>(Double(mesh.boundsMax[0]), Double(mesh.boundsMax[1]), Double(mesh.boundsMax[2]))
+        return lo.x.isFinite && hi.x.isFinite ? (lo, hi) : nil
+    }
+
     /// An edge within `edgeRadius` points wins over the face under the point, since edges are
     /// thin and faces are not. A Pencil tip is precise, so its radius is about half a finger's.
     static func pick(at point: CGPoint, in size: CGSize, camera: OrbitCamera,
@@ -26,12 +69,16 @@ enum ViewportPicker {
         var best: (t: Double, body: String, face: UInt32, normal: SIMD3<Double>)?
         let o = ray.origin, d = ray.direction
         for mesh in meshes {
+            if let (lo, hi) = validBounds(mesh), !rayHitsBox(ray, lo, hi) { continue }
             let p = mesh.positions, idx = mesh.indices
             var tri = 0
             var i = 0
             while i + 2 < idx.count {
                 defer { i += 3; tri += 1 }
                 let a = vertex(p, idx[i]), b = vertex(p, idx[i + 1]), c = vertex(p, idx[i + 2])
+                // Cheap per-triangle AABB rejection before Möller–Trumbore.
+                let tlo = simd_min(simd_min(a, b), c), thi = simd_max(simd_max(a, b), c)
+                if !rayHitsBox(ray, tlo, thi) { continue }
                 // Möller–Trumbore.
                 let e1 = b - a, e2 = c - a
                 let h = simd_cross(d, e2)
@@ -61,6 +108,8 @@ enum ViewportPicker {
                             meshes: [BodyMesh], within radius: CGFloat) -> Selection? {
         var best: (distance: CGFloat, body: String, world: SIMD3<Double>)?
         for mesh in meshes {
+            if let (lo, hi) = validBounds(mesh), let box = screenBox(lo, hi, camera: camera, size: size),
+               !box.insetBy(dx: -radius, dy: -radius).contains(point) { continue }
             let pts = mesh.edgePoints
             let n = pts.count / 3
             // Clamp the FFI's offsets: a malformed mesh must not index past the edge buffer.
