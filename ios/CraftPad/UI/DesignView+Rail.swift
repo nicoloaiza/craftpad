@@ -13,6 +13,7 @@ private extension View {
 /// and pointer hover (`help`), and are read by VoiceOver; menus hold the rest.
 struct IconRail: View {
     @ObservedObject var store: EngineStore
+    @AppStorage("railShowsLabels") private var labels = false
 
     var body: some View {
         let keys = !store.shortcutsBlocked
@@ -69,9 +70,12 @@ struct IconRail: View {
                     RailMenu(group: group, store: store)
                 }
             }
+            RailDivider()
+            RailLabelsToggle(shown: $labels)
         }
         .padding(6)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
+        .environment(\.railLabels, labels)
     }
 
     @ViewBuilder private func sketchTools(keys: Bool) -> some View {
@@ -141,10 +145,22 @@ struct IconRail: View {
     }
 }
 
-/// Whether an icon sits inside a flyout (a popover clips anything drawn outside it, so a name
-/// cannot be shown inline without resizing the popover).
+/// Whether the rail shows each icon's name beside it (remembered), and whether the icon sits
+/// inside a flyout (a popover clips anything drawn outside it, so a name shows inline there).
+struct RailLabelsKey: EnvironmentKey { static let defaultValue = false }
 struct InFlyoutKey: EnvironmentKey { static let defaultValue = false }
+struct InPopoverKey: EnvironmentKey { static let defaultValue = false }
 extension EnvironmentValues {
+    /// Inside a rail menu's popover: names always show, at their own width, so the popover
+    /// keeps one size (a name appearing on hover resized it under the pointer, over and over).
+    var inPopover: Bool {
+        get { self[InPopoverKey.self] }
+        set { self[InPopoverKey.self] = newValue }
+    }
+    var railLabels: Bool {
+        get { self[RailLabelsKey.self] }
+        set { self[RailLabelsKey.self] = newValue }
+    }
     var inFlyout: Bool {
         get { self[InFlyoutKey.self] }
         set { self[InFlyoutKey.self] = newValue }
@@ -152,9 +168,9 @@ extension EnvironmentValues {
 }
 
 /// A square icon button for the rail, 46 points: big enough for a finger, small enough that
-/// the whole rail fits beside the model. Its name is never shown inline: a hover or a long
-/// press shows a tooltip beside it (except inside a flyout, which clips its popover), and
-/// VoiceOver always reads the name and whether the tool is selected.
+/// the whole rail fits beside the model. With names on, the name sits to the icon's right (the
+/// icon keeps its size); with names off, it shows as a tooltip beside the icon after the Pencil
+/// or the pointer rests on it for 0.3 s, or after a long press of the finger.
 struct IconButton: View {
     let symbol: String
     let title: String
@@ -164,7 +180,9 @@ struct IconButton: View {
     var keyHint: String? = nil
     let action: () -> Void
 
+    @Environment(\.railLabels) private var labels
     @Environment(\.inFlyout) private var inFlyout
+    @Environment(\.inPopover) private var inPopover
     @State private var tip = false
     @State private var hoverTask: Task<Void, Never>?
     @State private var pressedForTip = false
@@ -178,19 +196,45 @@ struct IconButton: View {
             tip = false
             action()
         } label: {
-            Image(systemName: symbol)
-                .font(.system(size: 19, weight: .medium))
-                .frame(width: 46, height: 46)
-                .background(selected ? tint.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 11))
-                .foregroundStyle(color)
-                .contentShape(RoundedRectangle(cornerRadius: 11))
+            HStack(spacing: 6) {
+                Image(systemName: symbol)
+                    .font(.system(size: 19, weight: .medium))
+                    .frame(width: 46, height: 46)
+                    .background(selected ? tint.opacity(0.2) : .clear, in: RoundedRectangle(cornerRadius: 11))
+                    .foregroundStyle(color)
+                if inPopover {
+                    Text(title)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .fixedSize()
+                        .padding(.trailing, 6)
+                } else if labels || (inFlyout && tip) {
+                    // A fixed column: a long name shrinks a little, then is cut, never wider.
+                    Text(title)
+                        .font(.footnote.weight(.medium))
+                        .foregroundStyle(color)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.7)
+                        .truncationMode(.tail)
+                        // Its own height always: squeezed rows (a scrolling rail) must not shrink it.
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 132, alignment: .leading)
+                        .padding(.trailing, 4)
+                }
+            }
+            // The whole row takes the touch, not only the glyph's drawn pixels: a plain button
+            // hit-tests only what it draws, so a finger beside a thin icon missed it.
+            .contentShape(RoundedRectangle(cornerRadius: 11))
         }
         .buttonStyle(.plain)
         .contentShape(.hoverEffect, RoundedRectangle(cornerRadius: 11))
         .hoverEffect(.highlight)
         .onHover { inside in
             hoverTask?.cancel()
-            if inside, !inFlyout {
+            // Names already showing (or shown inline in a list, where a name appearing would
+            // move the row under the pointer and flicker): no hover tip.
+            if inside, !labels, !inFlyout, !inPopover {
                 hoverTask = Task { @MainActor in
                     try? await Task.sleep(for: .milliseconds(300))
                     if !Task.isCancelled { withAnimation(.easeOut(duration: 0.12)) { tip = true } }
@@ -200,9 +244,9 @@ struct IconButton: View {
             }
         }
         .simultaneousGesture(LongPressGesture(minimumDuration: 0.45).onEnded { _ in
-            guard !inFlyout else { return }
+            guard !labels, !inPopover else { return }
             pressedForTip = true
-            withAnimation(.easeOut(duration: 0.12)) { tip = true }
+            if inFlyout { tip = true } else { withAnimation(.easeOut(duration: 0.12)) { tip = true } }
             hoverTask?.cancel()
             hoverTask = Task { @MainActor in
                 try? await Task.sleep(for: .seconds(1.6))
@@ -211,7 +255,7 @@ struct IconButton: View {
             }
         })
         .overlay(alignment: .leading) {
-            if tip, !inFlyout {
+            if tip, !labels, !inFlyout, !inPopover {
                 RailTooltip(title: title, keyHint: keyHint)
                     .offset(x: 60)
                     .allowsHitTesting(false)
@@ -250,6 +294,31 @@ struct RailTooltip: View {
     }
 }
 
+/// The rail's last button: shows or hides the names beside the icons.
+struct RailLabelsToggle: View {
+    @Binding var shown: Bool
+
+    var body: some View {
+        Button {
+            withAnimation(.easeInOut(duration: 0.18)) { shown.toggle() }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: shown ? "chevron.left.2" : "chevron.right.2")
+                    .font(.system(size: 13, weight: .semibold))
+                    .frame(width: 46, height: 30)
+                if shown {
+                    Text("Ocultar nombres").font(.caption).frame(width: 132, alignment: .leading)
+                }
+            }
+            .foregroundStyle(.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .hoverEffect(.highlight)
+        .accessibilityLabel(shown ? "Ocultar nombres de las herramientas" : "Mostrar nombres de las herramientas")
+    }
+}
+
 /// One of the menus, as a rail icon: its entries open beside it, to the right, as icons.
 struct RailMenu: View {
     let group: MenuGroup
@@ -275,8 +344,8 @@ struct FlyoutItem: Identifiable {
     var id: String { title + symbol }
 }
 
-/// A rail icon whose choices open to its right, as a column of icons (names on hover and for
-/// VoiceOver), and close once one is picked.
+/// A rail icon whose choices open to its right, as a column of icons with their names, and
+/// close once one is picked.
 struct IconFlyout: View {
     let symbol: String
     let title: String
@@ -304,6 +373,8 @@ struct IconFlyout: View {
                 }
                 .padding(6)
                 .environment(\.inFlyout, true)
+                .environment(\.inPopover, true)
+                .environment(\.railLabels, false)
                 .transaction { $0.animation = nil }
                 .presentationCompactAdaptation(.popover)
             }
@@ -365,7 +436,7 @@ struct ToolPalette: View {
 
 /// One line saying what the next step is, worked out from where the design is.
 
-/// The left bar's single «Patrón» entry: Lineal and Circular open to its right, as icons.
+/// The left bar's single «Patrón» entry: Lineal and Circular open to its right.
 struct PatternChoiceRows: View {
     @ObservedObject var store: EngineStore
     let isSketch: Bool
