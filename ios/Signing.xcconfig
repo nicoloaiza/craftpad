@@ -1,0 +1,5 @@
+// Signing for your own builds. Put your team in ios/Local.xcconfig (ignored by git), e.g.
+//   DEVELOPMENT_TEAM = ABCDE12345
+// so regenerating the project with XcodeGen keeps it.
+CODE_SIGN_STYLE = Automatic
+#include? "Local.xcconfig"

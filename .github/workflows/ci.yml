@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# Each push supersedes the one before: only the newest run keeps a macOS runner.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bridge:
+    name: Puente Rust y tests de contrato (macOS)
+    runs-on: macos-15
+    # The engine is large and a hosted runner builds it from scratch in 1–3 h.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: SolidCraft upstream
+        run: scripts/fetch-solidcraft.sh
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Avisos de licencia al día
+        run: python3 scripts/third-party.py --check
+      - name: Formato Rust (solo los crates de este repo, no SolidCraft)
+        run: cargo fmt -p solidcraft-ffi -p uniffi-bindgen -- --check
+      - name: Tests del puente
+        run: cargo test -p solidcraft-ffi --locked
+
+  ios:
+    name: Compilar app para simulador (macOS)
+    runs-on: macos-15
+    # The engine is large and a hosted runner builds it from scratch in 1–3 h.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - name: SolidCraft upstream
+        run: scripts/fetch-solidcraft.sh
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: XcodeGen
+        run: brew install xcodegen
+      - name: Motor, bindings y proyecto Xcode
+        run: scripts/build-ios.sh
+      - name: xcodebuild build y tests (simulador)
+        run: |
+          DEST=$(xcrun simctl list devices available -j | python3 -c '
+          import json, sys
+          devices = [(runtime, d["name"], d["udid"]) for runtime, ds in json.load(sys.stdin)["devices"].items()
+                     if runtime.startswith("com.apple.CoreSimulator.SimRuntime.iOS") for d in ds]
+          ipad = next((d for d in devices if "iPad" in d[1]), None)
+          pick = ipad or (devices[0] if devices else None)
+          if not pick:
+              sys.exit("no hay simuladores iOS disponibles")
+          print(f"platform=iOS Simulator,id={pick[2]}")')
+          xcodebuild -project ios/CraftPad.xcodeproj \
+            -scheme CraftPad \
+            -configuration Debug \
+            -sdk iphonesimulator \
+            -destination "$DEST" \
+            ARCHS=arm64 \
+            CODE_SIGNING_ALLOWED=NO \
+            test

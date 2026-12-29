@@ -1,0 +1,29 @@
+[package]
+name = "solidcraft-ffi"
+description = "SolidCraft's engine for Swift (UniFFI): the session, its commands, design files and display meshes"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+# staticlib: linked into the iPad app through the XCFramework.
+# cdylib: what uniffi-bindgen reads the interface from (library mode).
+# lib: for the Rust tests.
+crate-type = ["staticlib", "cdylib", "lib"]
+name = "solidcraft_ffi"
+
+[dependencies]
+# Without `plugins`: the plugin runtime is wasmtime with Cranelift, a JIT, which iOS apps may
+# not run. Everything else the desktop app ships with stays on.
+solidcraft-engine = { path = "../../solidcraft/crates/engine", default-features = false, features = ["solidcore", "mesh-convert", "cadir"] }
+# The kernel's 2D region types (sketch profiles' loops), to send their outlines to the app.
+cad-values = { path = "../../solidcraft/solidcore/crates/cad-values" }
+serde_json = "1"
+thiserror = "2"
+uniffi = "0.29"
+
+[dev-dependencies]
+serde_json = "1"
+# Writes the test pictures for the reference-image contract (already in the lock through the engine).
+png = "0.18"
