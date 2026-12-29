@@ -628,7 +628,10 @@ final class ViewportRenderer: NSObject, MTKViewDelegate {
         let helper: SIMD3<Double> = abs(n.z) < 0.9 ? [0, 0, 1] : [1, 0, 0]
         let a = simd_normalize(simd_cross(helper, n)), b = simd_cross(n, a)
         let half = max(simd_length(box.1 - box.0), 1) * 1.5
-        let corners = [centre - a * half - b * half, centre + a * half - b * half, centre + a * half + b * half, centre - a * half + b * half]
+        // In steps, with types: Xcode 16.4 gives up on the four sums in one literal.
+        let ha: SIMD3<Double> = a * half, hb: SIMD3<Double> = b * half
+        let low: SIMD3<Double> = centre - hb, high: SIMD3<Double> = centre + hb
+        let corners: [SIMD3<Double>] = [low - ha, low + ha, high + ha, high - ha]
         var quad: [Float] = []
         for i in [0, 1, 2, 0, 2, 3] { quad += [Float(corners[i].x), Float(corners[i].y), Float(corners[i].z)] }
         guard let quadBuffer = scratchBuffer(quad) else { return }

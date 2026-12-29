@@ -1210,7 +1210,11 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
             return [p - up * k, p + up * k, p - right * k, p + right * k]
         }
         func thick(_ pts: [SIMD3<Float>]) -> [SIMD3<Float>] {
-            [SIMD3<Float>.zero, up * d * 0.7, -up * d * 0.7, right * d * 0.7, -right * d * 0.7].flatMap { o in pts.map { $0 + o } }
+            // In steps, with types: Xcode 16.4 gives up on it as one expression (also below).
+            let k: Float = d * 0.7
+            let u: SIMD3<Float> = up * k, r: SIMD3<Float> = right * k
+            let offsets: [SIMD3<Float>] = [.zero, u, -u, r, -r]
+            return offsets.flatMap { (o: SIMD3<Float>) -> [SIMD3<Float>] in pts.map { $0 + o } }
         }
         if let line = store.measurement?.line, line.count == 2 {
             let a = SIMD3<Float>(line[0]), b = SIMD3<Float>(line[1])
@@ -1220,8 +1224,11 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
             let a = SIMD3<Float>(line[0]), b = SIMD3<Float>(line[1])
             var dashes: [SIMD3<Float>] = []
             let n = 24
+            let span: SIMD3<Float> = b - a
             for i in Swift.stride(from: 0, to: n, by: 2) {
-                dashes += [a + (b - a) * Float(i) / Float(n), a + (b - a) * Float(i + 1) / Float(n)]
+                let from: Float = Float(i) / Float(n), to: Float = Float(i + 1) / Float(n)
+                let start: SIMD3<Float> = a + span * from, end: SIMD3<Float> = a + span * to
+                dashes += [start, end]
             }
             out.append((dashes + cross(a) + cross(b), SIMD4(0.15, 0.45, 1.0, 1)))
         }
@@ -1771,9 +1778,10 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
         if simd_length(u) < 1e-6 { u = simd_cross(a, [1, 0, 0]) }
         u = simd_normalize(u)
         let v = simd_cross(a, u)
-        return (0...Self.ringSteps).map { i in
-            let t = Double(i) / Double(Self.ringSteps) * 2 * .pi
-            return h.centre + r * (cos(t) * u + sin(t) * v)
+        return (0...Self.ringSteps).map { (i: Int) -> SIMD3<Double> in
+            let t: Double = Double(i) / Double(Self.ringSteps) * 2 * .pi
+            let x: SIMD3<Double> = cos(t) * u, y: SIMD3<Double> = sin(t) * v
+            return h.centre + r * (x + y)
         }
     }
 
@@ -1890,9 +1898,12 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
         let r = mm * Self.turnRadius * radiusScale
         let (e1, e2) = turnFrame(axis, g: g, eye: renderer.camera.eye)
         let steps = 16
-        return (0...steps).map { i in
-            let t = .pi / 4 - Self.turnHalfSpan + 2 * Self.turnHalfSpan * Double(i) / Double(steps)
-            return g.centre + r * (cos(t) * e1 + sin(t) * e2)
+        let start: Double = .pi / 4 - Self.turnHalfSpan
+        let stride: Double = 2 * Self.turnHalfSpan / Double(steps)
+        return (0...steps).map { (i: Int) -> SIMD3<Double> in
+            let t: Double = start + stride * Double(i)
+            let x: SIMD3<Double> = cos(t) * e1, y: SIMD3<Double> = sin(t) * e2
+            return g.centre + r * (x + y)
         }
     }
 
@@ -1953,14 +1964,16 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
         }
         // A circular pattern's chosen axis stays lit between drags.
         let dragging = store.rotateDragAxis ?? (store.activeTool?.kind == .patternCircular ? store.activeTool?.patternAxis : nil)
-        return WorldAxis.allCases.compactMap { axis in
+        return WorldAxis.allCases.compactMap { (axis: WorldAxis) -> ViewportRenderer.CurvedArrow? in
             guard let path = ring(axis) else { return nil }
-            let active = dragging == axis
-            var color = active ? ViewportRenderer.activeArrowColor : Self.orange
+            let active: Bool = dragging == axis
+            var color: SIMD4<Float> = active ? ViewportRenderer.activeArrowColor : Self.orange
             color.w = dragging == nil || active ? 1 : 0.25
             // Heads at two places on the ring, pointing the positive way.
-            let heads = [Self.ringSteps / 8, Self.ringSteps * 5 / 8].map { i in
-                (from: path[i], tip: path[i] + simd_normalize(path[i + 1] - path[i - 1]) * mm * 15)
+            var heads: [(from: SIMD3<Double>, tip: SIMD3<Double>)] = []
+            for i in [Self.ringSteps / 8, Self.ringSteps * 5 / 8] {
+                let along: SIMD3<Double> = simd_normalize(path[i + 1] - path[i - 1])
+                heads.append((from: path[i], tip: path[i] + along * (mm * 15)))
             }
             return .init(path: path, heads: heads, color: color, radius: active ? 2.8 : 2, headRadius: active ? 8 : 6.5)
         }
@@ -2081,7 +2094,9 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
                 }
                 var out: [SIMD3<Float>] = []
                 for h in [half, half * 0.96] {
-                    let q = [o - x * h - y * h, o + x * h - y * h, o + x * h + y * h, o - x * h + y * h]
+                    let hx: SIMD3<Double> = x * h, hy: SIMD3<Double> = y * h
+                    let low: SIMD3<Double> = o - hy, high: SIMD3<Double> = o + hy
+                    let q: [SIMD3<Double>] = [low - hx, low + hx, high + hx, high - hx]
                     for i in 0..<4 { out += [SIMD3<Float>(q[i]), SIMD3<Float>(q[(i + 1) % 4])] }
                 }
                 // A short tick out of the middle: which side is up.
