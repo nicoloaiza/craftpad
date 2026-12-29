@@ -974,7 +974,16 @@ final class CraftPadTests: XCTestCase {
                     $0.patternDistanceMode = mode; $0.patternDistanceMode2 = .spacing
                 }
                 let u = V(a1.vector[0], a1.vector[1], a1.vector[2]), w = V(a2.vector[0], a2.vector[1], a2.vector[2])
-                has(try mids(b), (0...2).flatMap { i in (0...1).map { mid + u * Double(i) * 30 + w * Double($0) * 25 } }, "patrón lineal \(a1)\(a2) \(mode)", p)
+                // Plain loops: Xcode 16.4 can't type-check this as one nested map in time.
+                var want: [V] = []
+                for i in 0...2 {
+                    for j in 0...1 {
+                        let along: V = u * (Double(i) * 30)
+                        let across: V = w * (Double(j) * 25)
+                        want.append(mid + along + across)
+                    }
+                }
+                has(try mids(b), want, "patrón lineal \(a1)\(a2) \(mode)", p)
             }
         }
         let centre = V(5, 6, 7)
@@ -989,8 +998,10 @@ final class CraftPadTests: XCTestCase {
                             $0.patternAngleMode = mode; $0.patternReversed = rev; $0.patternOrientation = orient
                         }
                         let ax = V(axis.vector[0], axis.vector[1], axis.vector[2])
-                        let want = (0...3).map { i in
-                            centre + simd_quatd(angle: Double(i) * step * (rev ? -1 : 1) * .pi / 180, axis: ax).act(mid - centre)
+                        let stepRadians: Double = (rev ? -step : step) * Double.pi / 180
+                        let want: [V] = (0...3).map { (i: Int) -> V in
+                            let turn = simd_quatd(angle: Double(i) * stepRadians, axis: ax)
+                            return centre + turn.act(mid - centre)
                         }
                         let got = try b.shapes()
                         has(orient == .uniform ? got.map(\.mid) : got.map(\.centroid), want, "patrón circular \(axis) \(mode) \(angle) rev=\(rev) \(orient)", p)
