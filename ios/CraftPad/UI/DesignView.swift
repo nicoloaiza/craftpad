@@ -677,7 +677,7 @@ struct MessageBanner: View {
     }
 }
 
-// MARK: - Shapr3D's menus
+// MARK: - Menus
 
 /// One entry of a menu or of the context menu. `ready` entries run; the others are there so
 /// the interface is complete, and say so when tapped.
@@ -740,7 +740,7 @@ struct MenuGroup: Identifiable {
     var id: String { title }
 }
 
-/// The menus, in Shapr3D's order (Sketch, Constraints, Insert, Construct, Transform, Tools,
+/// The menus, in order (Sketch, Constraints, Insert, Construct, Transform, Tools,
 /// Modes), with SolidCraft's implementations where the iPad app has them. On the main actor,
 /// like the store it reads and the views that ask it.
 @MainActor
@@ -817,7 +817,7 @@ enum Catalog {
         }
     }
 
-    /// What can be done with the selection, Shapr3D-style. Extrude and Revolve are not here:
+    /// What can be done with the selection. Extrude and Revolve are not here:
     /// they are in the left bar, and an extrudable pick shows the arrow at once.
     static func context(for selection: [Selection], store: EngineStore) -> [MenuEntry] {
         guard let first = selection.first else { return [] }
@@ -1882,7 +1882,7 @@ struct SketchOpPanel: View {
 
 // MARK: - Top right: the view cube
 
-/// A cube turned as the model is, as in Shapr3D. Tap a face to look straight at it, an edge for
+/// A cube turned as the model is. Tap a face to look straight at it, an edge for
 /// the view between its two faces, a corner for the three-quarter view from it; drag the cube to
 /// turn the view. The house goes back to the isometric view. The X, Y and Z axes come out of its
 /// corner, so the cube also says which way they run.

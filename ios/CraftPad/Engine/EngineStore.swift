@@ -539,7 +539,7 @@ final class EngineStore: ObservableObject {
             || gizmoEntry != nil || sectionOffsetEntry
     }
 
-    /// A Shapr3D tool that has its menu entry but no implementation in the iPad app yet.
+    /// A tool that has its menu entry but no implementation in the iPad app yet.
     func comingSoon(_ name: String) {
         message = "«\(name)» todavía no está en la app de iPad. Está en el menú para ver cómo queda la interfaz."
     }
@@ -2718,7 +2718,7 @@ final class EngineStore: ObservableObject {
 
     /// Where the open tool's 3D arrow sits and which way it points, if it has one.
     ///
-    /// Shown as soon as something extrudable is picked, before any tool is open (Shapr3D): drag
+    /// Shown as soon as something extrudable is picked, before any tool is open: drag
     /// it and Extrude opens with that distance; tap it and Extrude opens with the value dialog.
     var toolHandle: (origin: SIMD3<Double>, direction: SIMD3<Double>)? {
         // A whole sketch picked shows Mover's manipulator; its regions still extrude by a tap
@@ -3344,7 +3344,7 @@ final class EngineStore: ObservableObject {
         if edgeHandle != nil { open(.fillet) } else { armExtrude() }
     }
 
-    // MARK: Edge arrow (Shapr3D): drag in for a fillet, out for a chamfer
+    // MARK: Edge arrow: drag in for a fillet, out for a chamfer
 
     /// Whether the open tool rounds or chamfers edges.
     var edgeToolOpen: Bool { activeTool?.kind == .fillet || activeTool?.kind == .chamfer }

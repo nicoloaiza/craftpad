@@ -1,8 +1,7 @@
-# Funciones de Shapr3D que faltan en CraftPad
+# Funciones de CraftPad: qué hay y qué falta
 
-Comparación de lo que ofrece Shapr3D (según su documentación pública y sus notas de versión;
-no se probó Shapr3D para esto) con lo que hace CraftPad hoy, verificado contra el código de la
-app (`ios/CraftPad`) y el catálogo de comandos del motor SolidCraft
+Lista de funciones habituales en una app de CAD y lo que hace CraftPad hoy con cada una,
+verificado contra el código de la app (`ios/CraftPad`) y el catálogo de comandos del motor SolidCraft
 (`solidcraft/docs/features.md`, generado desde el registro de comandos).
 
 Leyenda: `[x]` hecho · `[~]` parcial (con la razón) · `[ ]` no está, y no se planea: el proyecto
@@ -20,7 +19,7 @@ dice «falta en el motor», no hay comando todavía).
 | Historial y organización | 8 | 0 | 0 |
 | Inspección y visualización | 2 | 0 | 4 |
 | Planos e intercambio | 8 | 1 | 6 |
-| Mejoras de uso pedidas (fuera de la lista de Shapr3D) | 8 | 0 | 0 |
+| Mejoras de uso pedidas (fuera de la lista inicial) | 8 | 0 | 0 |
 | **Total** | **64** | **1** | **10** |
 
 ## Boceto
@@ -105,7 +104,7 @@ dice «falta en el motor», no hay comando todavía).
 - [ ] Enlaces para compartir (de la app). Hoy se comparten archivos con la hoja de compartir.
 - [~] Realidad aumentada: parcial. Se exporta USDZ y se abre en Vista rápida con AR; no hay AR dentro de la app.
 
-## Mejoras de uso pedidas (fuera de la lista de Shapr3D)
+## Mejoras de uso pedidas (fuera de la lista inicial)
 
 - [x] Barra izquierda solo con iconos y submenús a la derecha, con el nombre junto a cada icono; cada botón responde en todo su cuadro y no hay repetidos
 - [x] Tooltips al pasar el Pencil o mantener pulsado, y nombres a la derecha de la barra que se muestran u ocultan. Sin desbordes ni parpadeo en los submenús.

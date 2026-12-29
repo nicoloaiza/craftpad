@@ -830,7 +830,7 @@ struct ConstraintGlyph: View {
     }
 }
 
-/// The constraints of the sketch in hand, as Shapr3D and MakerSVG do them. While editing:
+/// The constraints of the sketch in hand, as MakerSVG does them. While editing:
 /// every constraint as an icon (lit when the picked curves are enough, waiting for more curves
 /// otherwise), then those the sketch has. A finished sketch: only those it has.
 struct ConstraintsPanel: View {

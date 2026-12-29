@@ -1558,7 +1558,7 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
 
     // MARK: - Box selection
 
-    /// Edges wholly inside the box, as Fusion and Shapr3D's window selection: drag the Pencil
+    /// Edges wholly inside the box, as Fusion's window selection: drag the Pencil
     /// over the model to pick many edges for a fillet or chamfer at once.
     private func boxSelect(_ box: CGRect) {
         guard let renderer else { return }
@@ -1596,7 +1596,7 @@ final class ViewportCoordinator: NSObject, CADCanvasInput {
     // MARK: - The tool's 3D arrow
 
     /// The arrow is the same size on screen whatever the distance: it sits where the extrusion
-    /// ends and moves with it, but does not stretch with it (Shapr3D's arrow).
+    /// ends and moves with it, but does not stretch with it.
     private static let arrowPoints = 52.0
 
     private var handleTip: (origin: SIMD3<Double>, tip: SIMD3<Double>, direction: SIMD3<Double>)? {

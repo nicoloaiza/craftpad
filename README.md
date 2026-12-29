@@ -136,7 +136,7 @@ selección, y arrastrar el Pencil sobre el modelo elige las aristas que quedan d
 - **Exportar:** STL, 3MF, OBJ, STEP, IGES, glTF y USDZ; los bocetos, a DXF y SVG.
 
 El detalle, con el comando del motor que usa cada función, está en
-[`docs/FALTANTES-SHAPR3D.md`](docs/FALTANTES-SHAPR3D.md).
+[`docs/FUNCIONES.md`](docs/FUNCIONES.md).
 
 **Estado:** el proyecto solo recibe correcciones y mejoras de lo que ya existe; no se planean
 funciones nuevas.

@@ -40,7 +40,7 @@ struct OrbitCamera {
     }
 
     /// One of the standard views, about the same target and distance (Z up, X to the right in
-    /// the top and front views, as in Shapr3D and SolidCraft).
+    /// the top and front views, as in SolidCraft).
     mutating func set(_ view: StandardView) {
         switch view {
         case .top: (yaw, pitch) = (-.pi / 2, 1.55)

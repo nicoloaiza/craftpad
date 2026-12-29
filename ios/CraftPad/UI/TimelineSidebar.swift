@@ -247,7 +247,7 @@ struct TimelineSidebar: View {
     }
 }
 
-/// The design's elements, as Shapr3D's left list: sketches and bodies, each with its eye. Tap
+/// The design's elements, as the left list: sketches and bodies, each with its eye. Tap
 /// to select it in the model; the eye hides or shows it.
 struct ElementsSidebar: View {
     @ObservedObject var store: EngineStore

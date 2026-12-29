@@ -9,7 +9,7 @@ private extension View {
     }
 }
 
-/// The tools for the mode you are in, as icons: Shapr3D's left bar. Names show on Pencil hover
+/// The tools for the mode you are in, as icons: the left bar. Names show on Pencil hover
 /// and pointer hover (`help`), and are read by VoiceOver; menus hold the rest.
 struct IconRail: View {
     @ObservedObject var store: EngineStore
