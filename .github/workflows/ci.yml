@@ -24,8 +24,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Avisos de licencia al día
         run: python3 scripts/third-party.py --check
-      - name: Formato Rust
-        run: cargo fmt --all -- --check
+      - name: Formato Rust (solo los crates de este repo, no SolidCraft)
+        run: cargo fmt -p solidcraft-ffi -p uniffi-bindgen -- --check
       - name: Tests del puente
         run: cargo test -p solidcraft-ffi --locked
 
