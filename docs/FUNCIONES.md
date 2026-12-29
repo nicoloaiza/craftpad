@@ -1,6 +1,6 @@
 # Funciones de CraftPad: qué hay y qué falta
 
-**Español** · [English](FEATURES.md)
+[English](FEATURES.md) · **Español**
 
 Lista de funciones habituales en una app de CAD y lo que hace CraftPad hoy con cada una,
 verificado contra el código de la app (`ios/CraftPad`) y el catálogo de comandos del motor SolidCraft

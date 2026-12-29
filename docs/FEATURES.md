@@ -1,6 +1,6 @@
 # CraftPad features: what is there and what is not
 
-[Español](FUNCIONES.md) · **English**
+**English** · [Español](FUNCIONES.md)
 
 A list of features usual in a CAD app and what CraftPad does with each today, checked against the
 app's code (`ios/CraftPad`) and the SolidCraft engine's command catalogue
