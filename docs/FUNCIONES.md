@@ -24,6 +24,10 @@ dice «falta en el motor», no hay comando todavía).
 
 ## Boceto
 
+Dibujar un rectángulo y un círculo, acotar el diámetro y cambiarlo con la calculadora:
+
+![Boceto con una cota de diámetro](gifs/boceto.gif)
+
 - [x] Arco (3 puntos y tangente): `sketch.arc.three_point`, `sketch.arc.tangent`
 - [x] Spline (interpolada y por puntos de control): `sketch.spline.fit_point`, `sketch.spline.control_point`
 - [x] Elipse: `sketch.ellipse`
@@ -47,6 +51,22 @@ dice «falta en el motor», no hay comando todavía).
 
 ## Modelado
 
+Extruir: se toca una zona del boceto y se arrastra la flecha naranja.
+
+![Extruir una zona del boceto](gifs/extruir.gif)
+
+Redondear: se eligen las aristas y se arrastra para cambiar el radio.
+
+![Redondear dos aristas](gifs/redondear.gif)
+
+Patrón lineal: la distancia se ajusta arrastrando la flecha.
+
+![Patrón lineal de un cuerpo](gifs/patron.gif)
+
+Mover y girar: «Seleccionar cuerpo» muestra el manipulador, con flechas rectas para mover y curvas para girar.
+
+![Mover y girar un cuerpo](gifs/mover.gif)
+
 - [x] Barrido: `solid.sweep`; giro, escala final, orientación, nuevo/unir/restar
 - [x] Recubrir (loft): `solid.loft`; figuras o caras numeradas, nuevo/unir/restar
 - [x] Dividir cuerpo: `solid.split_body`; por plano, cara o líneas de boceto
@@ -68,6 +88,10 @@ dice «falta en el motor», no hay comando todavía).
 
 ## Historial y organización
 
+Cambiar la distancia de una extrusión ya hecha: el redondeo que viene después se recalcula solo.
+
+![Editar una operación del historial](gifs/historial.gif)
+
 - [x] Editar una operación ya hecha del historial: `timeline.inspect`, `parameters.change`, `timeline.edit`. Al tocar una operación en el historial (o «Editar» en su menú) se abre un panel con sus valores; cada uno abre la calculadora, y el resultado (nuevo/unir/restar/intersecar) se puede cambiar donde la operación lo tiene. Recalcula todo lo que viene después en un solo paso de deshacer y avisa si algo deja de calcularse. Sin manipulador en el visor para esto: los valores van por campo y calculadora.
 - [x] Variables y expresiones: panel «Variables» (Insertar → Variables y expresiones) para crear, cambiar, renombrar y borrar variables con unidad (longitud, ángulo o sin unidad); el botón ƒ de «Editar» acepta nombres y fórmulas («ancho / 2»), y cambiar una variable recalcula todo lo que la usa.
 - [x] Grupos en el historial: botón de carpeta en el Historial para elegir operaciones seguidas y agruparlas; tocar el grupo lo pliega o despliega, y su menú permite renombrarlo, suprimirlo o desagruparlo.
@@ -79,6 +103,10 @@ dice «falta en el motor», no hay comando todavía).
 
 ## Inspección y visualización
 
+Vista de sección por el plano XZ, desplazando el corte con la flecha:
+
+![Vista de sección](gifs/seccion.gif)
+
 - [x] Medir: `inspect.measure`. Botón «Medir» en la barra (y en Modos y en los menús de cara y arista). Un elemento: arista (longitud, radio, diámetro, centro), cara (área, perímetro, radio si es cilíndrica), vértice (X, Y, Z, se imanta a las esquinas) o el cuerpo entero (volumen, área, masa con densidad a elegir, centro de masa, caja envolvente). Dos elementos: distancia mínima con su cota naranja en el visor y ΔX/ΔY/ΔZ, ángulo, centro a centro (línea azul discontinua) y distancia máxima. Cada valor se copia con un toque; «Limpiar» y «Listo».
 - [x] Vista de sección: solo de vista, en el renderer de Metal (plano de recorte y tapa con rayado por stencil); no cambia el modelo ni el historial, y no usa `inspect.section`. Desde Modos o el menú de una cara: plano XY, XZ, YZ o paralelo a la cara plana tocada, por el centro del modelo y mirando a la cámara. Flecha para desplazarlo y flechas curvas para inclinarlo (con imán y valor escrito), desfase con calculadora, el punto blanco arrastrado a una esquina hace pasar el corte por ella, «Invertir lado», «Listo» (queda una píldora para volver o quitarlo) y «Quitar corte». Lo cortado no se puede tocar.
 - [ ] Materiales: `material.assign`, `material.list`
@@ -87,6 +115,10 @@ dice «falta en el motor», no hay comando todavía).
 - [ ] Análisis de curvatura y cebra: `inspect.curvature_map`, `inspect.zebra`
 
 ## Planos e intercambio
+
+Plano A4 con las vistas del modelo y cotas añadidas tocando aristas:
+
+![Plano 2D con cotas](gifs/planos.gif)
 
 - [x] Planos 2D con vistas y cotas: `drawing.create`, `drawing.view.move`, `drawing.dimension.add`, `drawing.sheet.set`. Modos → «Planos 2D»: frente, superior, lateral e isométrica con líneas ocultas a trazos, hoja A4, A3 o Carta (horizontal o vertical) con cajetín editable, mover vistas arrastrando (las alineadas siguen), cotas de longitud, radio, diámetro y ángulo tocando aristas, elegir y eliminar, deshacer. El plano se guarda en el diseño y se vuelve a dibujar desde el modelo al abrirlo.
 - [x] Exportar DXF: `drawing.export` (el plano) y `sketch.export_dxf` (un boceto), desde el botón Exportar del plano o el menú Exportar → «En 2D», con la hoja de compartir.

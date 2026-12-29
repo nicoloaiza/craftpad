@@ -117,6 +117,18 @@ no toca el documento). Los valores se ajustan arrastrando las flechas o el punto
 la cifra, que abre la calculadora (admite sumas como «10+5»). Tocar suma o quita elementos de la
 selección, y arrastrar el Pencil sobre el modelo elige las aristas que quedan dentro del recuadro.
 
+## Las herramientas en acción
+
+Grabado en la app, en el simulador de iPad. El círculo naranja marca dónde se toca; se añadió solo
+para grabar y las pausas están recortadas.
+
+| | |
+|---|---|
+| **Boceto y cotas**<br>![Dibujar un rectángulo y un círculo, y escribir su diámetro](docs/gifs/boceto.gif) | **Extruir**<br>![Tocar una zona del boceto y arrastrar la flecha para darle altura](docs/gifs/extruir.gif) |
+| **Redondear aristas**<br>![Elegir dos aristas y arrastrar para cambiar el radio](docs/gifs/redondear.gif) | **Patrón lineal**<br>![Repetir un cuerpo y arrastrar la flecha para separar las copias](docs/gifs/patron.gif) |
+| **Mover y girar**<br>![Seleccionar un cuerpo, subirlo y girarlo con el manipulador](docs/gifs/mover.gif) | **Vista de sección**<br>![Cortar la pieza por un plano y desplazar el corte](docs/gifs/seccion.gif) |
+| **Editar el historial**<br>![Cambiar la distancia de una extrusión ya hecha y ver cómo se recalcula la pieza](docs/gifs/historial.gif) | **Planos 2D**<br>![Crear un plano A4 con sus vistas y añadir cotas](docs/gifs/planos.gif) |
+
 ## Qué hace
 
 - **Proyectos:** biblioteca con carpetas, vistas previas, importación y papelera de 30 días. Los
